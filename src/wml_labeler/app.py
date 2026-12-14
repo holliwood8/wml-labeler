@@ -93,7 +93,7 @@ class Lane(BaseModel):
 
 
 def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
-    app = FastAPI(title="laras-labeler lite", version=__version__)
+    app = FastAPI(title="wml-labeler", version=__version__)
     vm = VideoManager(store, settings.frame_cache_size, settings.jpeg_quality)
     labels = LabelStore(store)
 

@@ -12,9 +12,9 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from laras_labeler.app import create_app
-from laras_labeler.config import Settings
-from laras_labeler.project import DEFAULT_BEHAVIORS, ProjectStore
+from wml_labeler.app import create_app
+from wml_labeler.config import Settings
+from wml_labeler.project import DEFAULT_BEHAVIORS, ProjectStore
 
 N, H, W, BITS = 90, 64, 96, 8
 #: one file per format a lab is likely to have: name -> how ffmpeg encodes it
@@ -204,4 +204,4 @@ def test_the_folder_window_shows_folders_and_videos_only(client, videos):
 
 def test_the_page_is_served_and_never_cached(client):
     r = client.get("/")
-    assert r.status_code == 200 and "laras-labeler" in r.text and r.headers["cache-control"] == "no-cache"
+    assert r.status_code == 200 and "wml-labeler" in r.text and r.headers["cache-control"] == "no-cache"

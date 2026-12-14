@@ -1,4 +1,4 @@
-"""`laras-labeler-lite` entry point: start the local server and open the browser on it."""
+"""`wml-labeler` entry point: start the local server and open the browser on it."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def _open_when_ready(host: str, port: int) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(
-        prog="laras-labeler-lite",
+        prog="wml-labeler",
         description="Mark when behaviours start and end in videos. Opens in the web browser; everything stays on this computer.")
     ap.add_argument("projects_root", nargs="?", default="~/behavior-labels",
                     help="the folder the labels are kept in (created on first run; default ~/behavior-labels)")

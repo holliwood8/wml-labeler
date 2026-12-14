@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>laras-labeler lite</title>
+<title>wml-labeler</title>
 <style>
   :root {
     --bg: #0f1218; --surface: #161a22; --surface-2: #1d222c; --btn: #212734; --btn-hover: #2b323f;
@@ -110,7 +110,7 @@
 </head>
 <body>
 <header>
-  <h1>laras-labeler <small>lite</small></h1>
+  <h1>wml-labeler</h1>
   <select id="projSel" title="The project: a set of videos and their labels" hidden></select>
   <span class="grow"></span>
   <span id="saved"></span>
@@ -126,7 +126,7 @@
 <div id="toast"></div>
 
 <script type="module">
-// laras-labeler lite: the page. Mark when behaviours start and end in a video, by hand.
+// wml-labeler: the page. Mark when behaviours start and end in a video, by hand.
 // Frames come from the server one by one (frame i is the file's frame i), kept a little ahead of the playhead.
 
 const $ = (id) => document.getElementById(id);

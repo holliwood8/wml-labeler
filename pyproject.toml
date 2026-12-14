@@ -1,7 +1,7 @@
 [project]
-name = "laras-labeler-lite"
+name = "wml-labeler"
 version = "0.1.0"
-description = "Mark when behaviours start and end in videos, by hand. laras-labeler without its machine learning."
+description = "Mark when behaviours start and end in videos, by hand, and export the list as CSV."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.scripts]
-laras-labeler-lite = "laras_labeler.cli:main"
+wml-labeler = "wml_labeler.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "httpx>=0.27", "ruff>=0.6", "imageio-ffmpeg>=0.5"]  # imageio-ffmpeg: an ffmpeg to make the test videos with
@@ -28,14 +28,14 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/laras_labeler"]
+packages = ["src/wml_labeler"]
 
 [tool.ruff]
 line-length = 140
 
 [tool.ruff.lint.per-file-ignores]
 # labels.py is laras-labeler's own file, kept as it is upstream.
-"src/laras_labeler/labels.py" = ["PLR0124", "RUF012"]
+"src/wml_labeler/labels.py" = ["PLR0124", "RUF012"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

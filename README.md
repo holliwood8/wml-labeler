@@ -1,4 +1,4 @@
-# Lara's Labeler Lite
+# wml-labeler
 
 Mark, by hand, when each behaviour starts and ends in a video, and save the list as a spreadsheet.
 
@@ -6,7 +6,7 @@ You open a video, play it, and press a key when a behaviour starts and again whe
 labels appear as coloured bars on a timeline under the video, where you can correct them. When you
 are done, one click saves every label as a CSV file that opens in Excel.
 
-This is a small version of [Lara's Labeler](https://github.com/talmolab/laras-labeler) from the
+It is built on [Lara's Labeler](https://github.com/talmolab/laras-labeler) from the
 Talmo Lab. It keeps the hand labelling and leaves out everything else: no pose tracking, no
 training, no automatic predictions. It needs no graphics card and no accounts, and it works on
 Windows, macOS and Linux.
@@ -55,10 +55,10 @@ one that knows about `uv`.
 Paste this and press Enter:
 
 ```bash
-uv tool install git+https://github.com/holliwood8/laras-labeler-lite
+uv tool install git+https://github.com/holliwood8/wml-labeler
 ```
 
-It is finished when you see a line that says `Installed 1 executable: laras-labeler-lite`.
+It is finished when you see a line that says `Installed 1 executable: wml-labeler`.
 
 If it says `git` is missing: on Windows install [Git for Windows](https://git-scm.com/download/win)
 (accept every default), on macOS click Install in the window that appears, on Ubuntu run
@@ -69,7 +69,7 @@ If it says `git` is missing: on Windows install [Git for Windows](https://git-sc
 Open a terminal, type this and press Enter:
 
 ```bash
-laras-labeler-lite
+wml-labeler
 ```
 
 Your web browser opens on the labeler. **Leave the terminal window open while you work**: closing it
@@ -168,20 +168,20 @@ contains file names and times only, no pictures.
 
 - **Where the labels live.** In a folder called `behavior-labels` in your home folder, one subfolder
   per project. To back up your work, copy that folder. To keep the labels somewhere else (a shared
-  drive, say), start the labeler with that folder: `laras-labeler-lite "D:\gait labels"`.
+  drive, say), start the labeler with that folder: `wml-labeler "D:\gait labels"`.
 - **If you move or rename your videos,** the labeler says it cannot find them and shows **Find the
   videos…**. Point it at the folder they are in now. Your labels are kept.
 - **Remove video…** takes a video and its labels out of the project. The video file itself is never
   deleted.
-- **Getting a newer version:** `uv tool upgrade laras-labeler-lite`
-- **Removing the labeler:** `uv tool uninstall laras-labeler-lite` (your labels stay in
+- **Getting a newer version:** `uv tool upgrade wml-labeler`
+- **Removing the labeler:** `uv tool uninstall wml-labeler` (your labels stay in
   `behavior-labels`).
 
 ## 6. If something goes wrong
 
 | What you see | What to do |
 |---|---|
-| `laras-labeler-lite: command not found` (or "not recognized") | Close the terminal, open a new one and try again. If it still fails, run `uv tool update-shell`, then open a new terminal. |
+| `wml-labeler: command not found` (or "not recognized") | Close the terminal, open a new one and try again. If it still fails, run `uv tool update-shell`, then open a new terminal. |
 | `uv: command not found` | Step 2 did not finish, or the terminal was not reopened. Repeat step 2 and open a new terminal. |
 | The page says it cannot connect | The terminal window was closed. Start the labeler again (section 2). |
 | "… could not be read as a video" | The file is damaged or is not a video. Try opening it in a video player. |
@@ -193,14 +193,14 @@ contains file names and times only, no pictures.
 ## For developers
 
 ```bash
-git clone https://github.com/holliwood8/laras-labeler-lite
-cd laras-labeler-lite
+git clone https://github.com/holliwood8/wml-labeler
+cd wml-labeler
 uv sync
 uv run pytest
-uv run laras-labeler-lite /path/to/labels --no-browser --port 8770
+uv run wml-labeler /path/to/labels --no-browser --port 8770
 ```
 
-- `src/laras_labeler/app.py` is the FastAPI server, `web/index.html` the whole page.
+- `src/wml_labeler/app.py` is the FastAPI server, `web/index.html` the whole page.
 - Frames are decoded from the original video with OpenCV and sent to the page as JPEGs, so no video
   is ever converted or copied. The tests check that frame numbers are exact on seven container and
   codec combinations.

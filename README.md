@@ -64,19 +64,34 @@ If it says `git` is missing: on Windows install [Git for Windows](https://git-sc
 (accept every default), on macOS click Install in the window that appears, on Ubuntu run
 `sudo apt install git`. Then open a new terminal and repeat step 3.
 
-## 2. Start the labeler (every time)
+### Step 4: put the icon on your desktop
 
-Open a terminal, type this and press Enter:
+Paste this and press Enter:
 
 ```bash
-wml-labeler
+wml-labeler --desktop-icon
 ```
 
-Your web browser opens on the labeler. **Leave the terminal window open while you work**: closing it
-stops the labeler. Your labels are already saved, so closing it never loses anything.
+A **wml-labeler** icon appears on your desktop. You can close the terminal: you will not need it
+again.
 
-If the browser does not open by itself, the terminal shows an address that starts with
-`http://127.0.0.1:`. Copy it into your browser.
+On Ubuntu, the first time, the icon may show a small cross or open as text. Right-click it and
+choose **Allow Launching**. This is needed once.
+
+## 2. Start the labeler (every time)
+
+**Double-click the wml-labeler icon on your desktop.** After a few seconds your web browser opens on
+the labeler.
+
+- The labeler keeps running quietly in the background until the computer is restarted or you log
+  out. Closing the browser tab does not stop it and never loses anything: your labels are saved as
+  you make them. Double-click the icon again to get the page back.
+- On Windows a small black window may flash for a moment when you double-click. That is normal.
+- On macOS the icon is a file called `wml-labeler.command`; double-clicking it also opens a Terminal
+  window, which you can close once the browser has opened.
+
+**Without the icon:** open a terminal, type `wml-labeler` and press Enter. Started this way, the
+labeler stops when you close the terminal window.
 
 ## 3. Label a video
 
@@ -168,12 +183,14 @@ contains file names and times only, no pictures.
 
 - **Where the labels live.** In a folder called `behavior-labels` in your home folder, one subfolder
   per project. To back up your work, copy that folder. To keep the labels somewhere else (a shared
-  drive, say), start the labeler with that folder: `wml-labeler "D:\gait labels"`.
+  drive, say), make the icon with that folder, `wml-labeler "D:\gait labels" --desktop-icon`, or start the labeler
+  from a terminal with `wml-labeler "D:\gait labels"`.
 - **If you move or rename your videos,** the labeler says it cannot find them and shows **Find the
   videos…**. Point it at the folder they are in now. Your labels are kept.
 - **Remove video…** takes a video and its labels out of the project. The video file itself is never
   deleted.
-- **Getting a newer version:** `uv tool upgrade wml-labeler`
+- **Getting a newer version:** `uv tool upgrade wml-labeler`, then restart the computer so the icon
+  opens the new version.
 - **Removing the labeler:** `uv tool uninstall wml-labeler` (your labels stay in
   `behavior-labels`).
 
@@ -183,7 +200,9 @@ contains file names and times only, no pictures.
 |---|---|
 | `wml-labeler: command not found` (or "not recognized") | Close the terminal, open a new one and try again. If it still fails, run `uv tool update-shell`, then open a new terminal. |
 | `uv: command not found` | Step 2 did not finish, or the terminal was not reopened. Repeat step 2 and open a new terminal. |
-| The page says it cannot connect | The terminal window was closed. Start the labeler again (section 2). |
+| The page says it cannot connect | The labeler is not running (the computer was restarted, or the terminal was closed). Double-click the icon again. |
+| Double-clicking the icon does nothing (Ubuntu) | Right-click the icon and choose **Allow Launching**, then double-click again. |
+| A window says the port is used by another program | Restart the computer and double-click the icon again. |
 | "… could not be read as a video" | The file is damaged or is not a video. Try opening it in a video player. |
 | "In this video's format, jumping around can show a picture one frame off" | Labels still work, but a start or end may be one picture off in that file. A copy of the video saved as `.mp4` does not have the problem. |
 | A video plays slowly | Very large videos are heavy. Lower the speed, or step with the arrow keys; labels are exact either way. |

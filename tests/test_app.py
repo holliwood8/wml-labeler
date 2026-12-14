@@ -205,3 +205,51 @@ def test_the_folder_window_shows_folders_and_videos_only(client, videos):
 def test_the_page_is_served_and_never_cached(client):
     r = client.get("/")
     assert r.status_code == 200 and "wml-labeler" in r.text and r.headers["cache-control"] == "no-cache"
+
+
+# ---------------------------------------------------------------- the desktop icon
+def test_the_icon_opens_a_running_labeler_starts_one_that_is_not_and_says_why_it_cannot(tmp_path):
+    from wml_labeler import desktop
+
+    opened, told, started = [], [], []
+
+    class Proc:
+        def __init__(self, code=None):
+            self.code = code
+
+        def poll(self):
+            return self.code
+
+    kw = {"browser": opened.append, "tell": lambda m, error=True: told.append(m), "sleep": lambda s: None}
+    # already running: only the browser opens
+    assert desktop.launch(tmp_path, probe=lambda p: "ours", start=lambda *a: started.append(a), **kw) == 0
+    assert opened == ["http://127.0.0.1:8770/"] and not started and not told
+    # not running: it is started, and the browser opens once it answers
+    answers = iter(["free", "free", "ours"])
+    start = lambda root, port: (started.append(root), (Proc(), tmp_path / "labeler.log"))[1]
+    assert desktop.launch(tmp_path, probe=lambda p: next(answers), start=start, **kw) == 0
+    assert started == [tmp_path] and len(opened) == 2 and not told
+    # another program has the port; the labeler stops while starting
+    assert desktop.launch(tmp_path, probe=lambda p: "other", start=start, **kw) == 1 and "another program" in told[-1]
+    (tmp_path / "labeler.log").write_text("boom: no such thing\n")
+    stop = lambda root, port: (Proc(1), tmp_path / "labeler.log")
+    assert desktop.launch(tmp_path, probe=lambda p: "free", start=stop, **kw) == 1 and "boom" in told[-1]
+    assert len(opened) == 2
+
+
+def test_the_icon_files_for_each_system(tmp_path, monkeypatch):
+    from wml_labeler import desktop
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    desk = tmp_path / "Desktop"
+    made = desktop.install_icon(desktop=desk, program="/opt/my tools/wml-labeler", platform="linux")
+    assert [f.name for f in made] == ["wml-labeler.desktop"] * 2 and made[1].parent == desk
+    text = made[1].read_text()
+    assert 'Exec="/opt/my tools/wml-labeler" "--from-icon"' in text and "Terminal=false" in text
+    assert made[1].stat().st_mode & 0o111 and (tmp_path / ".local/share/icons/wml-labeler.svg").is_file()
+    # a labels folder of one's own is carried by the icon
+    made = desktop.install_icon(tmp_path / "gait labels", desktop=desk, program="/bin/wml-labeler", platform="linux")
+    assert f'"{tmp_path / "gait labels"}" "--from-icon"' in made[1].read_text()
+    mac = desktop.install_icon(desktop=desk, program="/opt/my tools/wml-labeler", platform="darwin")
+    assert mac[0].name == "wml-labeler.command" and "exec '/opt/my tools/wml-labeler' --from-icon" in mac[0].read_text()
+    assert mac[0].stat().st_mode & 0o111

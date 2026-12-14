@@ -1,55 +1,27 @@
 [project]
-name = "laras-labeler"
+name = "laras-labeler-lite"
 version = "0.1.0"
-description = "Local, pose-based, human-in-the-loop behavior classifier — a lightweight modern JAABA."
-requires-python = ">=3.12"  # movement 0.17 requires >=3.12
+description = "Mark when behaviours start and end in videos, by hand. laras-labeler without its machine learning."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115",
-  "uvicorn[standard]>=0.30",
-  "sleap-io>=0.8",
-  "movement>=0.17",
-  "scikit-learn>=1.5",
+  "uvicorn>=0.30",
+  # reads exact frames from the original video file, whatever its format (it brings its own ffmpeg)
+  "opencv-python-headless>=4.8",
   "numpy>=1.26",
+  # the labels are laras-labeler's per-frame parquet files, so a project opens in the full labeler too
   "pandas>=2",
-  # direct imports: h5py for the fast .slp pose read (poseio), bottleneck for the window features.
-  # Both already arrive transitively (sleap-io, xarray[accel]) — pinned here so they stay.
-  "h5py>=3.10",
-  "bottleneck>=1.3",
   "pyarrow>=17",
-  "joblib>=1.4",
   "pydantic>=2",
-  "python-multipart>=0.0.9",
-  # The HCM database lookup that fills each clip's cage, spout and feeder outlines on open (hcm_roi).
-  # Without these it silently did nothing. It still needs HCM_DATABASE_URL and the Salk network.
-  "sqlalchemy>=2",
-  "psycopg[binary]>=3.1",
-  #
-  # INTEL-macOS WHEEL FLOOR. Several of movement's transitive dependencies stopped publishing
-  # x86_64 macOS wheels, so a plain `uvx --from git+...` there tries to build LLVM, PROJ and
-  # OpenCV from source and fails. These pins select the newest version of each that still ships
-  # a wheel for that platform, and apply ONLY there -- Apple Silicon and Linux resolve normally.
-  #   llvmlite / numba   via xarray[accel]          wheels stop at llvmlite 0.45
-  #   pyproj             via xarray[viz] -> cartopy wheels stop at 3.7.0
-  #   opencv             via movement                wheels stop at 4.10
-  "llvmlite<0.46; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-  "numba<0.63; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-  "pyproj<3.7.1; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-  "opencv-python-headless<4.11; sys_platform == 'darwin' and platform_machine == 'x86_64'",
 ]
-# NOTE (supersedes an earlier note here): movement 0.17 forces xarray[accel,io,viz]. That earlier
-# note named cartopy/pyproj as the only blocker and said numba/llvmlite were not one. Measured on
-# Intel macOS with uv, the resolution fails at llvmlite FIRST, then pyproj, then opencv -- all
-# three are blockers, and all three are fixed by the markered pins above. The alternative, if a
-# platform still cannot resolve, is to install movement's core without the viz extra
-# (`uv pip install movement --no-deps` plus its runtime deps) or to add uv dependency overrides.
 
 [project.scripts]
-laras-labeler = "laras_labeler.cli:main"
-# Same app, a name for the HiDRA-in-the-loop workflow: pick a pretrained HiDRA head, review what it
-# proposes, fine-tune it on what you accepted. NOT a fork -- one codebase, one install. It differs
-# from `laras-labeler` only in reporting the HiDRA runtime at startup, so a missing checkout is
-# named on the terminal as well as in the GUI.
-hidra-in-the-loop = "laras_labeler.cli:hidra_main"
+laras-labeler-lite = "laras_labeler.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "httpx>=0.27", "ruff>=0.6", "imageio-ffmpeg>=0.5"]  # imageio-ffmpeg: an ffmpeg to make the test videos with
 
 [build-system]
 requires = ["hatchling"]
@@ -57,3 +29,13 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/laras_labeler"]
+
+[tool.ruff]
+line-length = 140
+
+[tool.ruff.lint.per-file-ignores]
+# labels.py is laras-labeler's own file, kept as it is upstream.
+"src/laras_labeler/labels.py" = ["PLR0124", "RUF012"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

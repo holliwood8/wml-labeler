@@ -1,6 +1,7 @@
-"""laras-labeler — local, pose-based, human-in-the-loop behavior classifier.
+"""laras-labeler lite: mark when behaviours start and end in videos, by hand.
 
-See PLAN.md for the full design. This package is being built v0a -> v0b -> v1.
+laras-labeler (https://github.com/talmolab/laras-labeler) without its machine learning: no poses,
+no training, no predictions. Projects keep laras-labeler's layout on disk.
 """
 
 __version__ = "0.1.0"

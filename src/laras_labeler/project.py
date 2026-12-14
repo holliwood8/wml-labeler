@@ -1,12 +1,13 @@
-"""On-disk project store (PLAN.md §9).
+"""On-disk project store.
 
 A project is a directory under the projects root:
 
     <projects_root>/<pid>/
-      ├── project.json        manifest (name, behaviors, videos, feature_config, roles)
+      ├── project.json        manifest (name, behaviors, videos)
       └── labels/<video_id>.parquet
 
-Videos and .slp files are referenced by path, never copied.
+Videos are referenced by path, never copied. The layout is laras-labeler's, so a project made here
+opens in the full laras-labeler too.
 """
 
 from __future__ import annotations
@@ -14,38 +15,24 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
-import sleap_io as sio
+from .video import probe
 
 SCHEMA_VERSION = 1
 
-DEFAULT_FEATURE_CONFIG = {
-    "wradius_seconds": 0.5,
-    "stats": ["mean", "std", "min", "max", "change"],
-    "radii_seconds": [0.07, 0.25, 0.5],
-    "offsets": [0],
-    "pool_aggregates": ["min", "mean", "max"],
-    "confidence_threshold": 0.0,
-    "per_slot": False,
-    "egocentric": True,        # posture extents in the heading frame (rotation-invariant)
-    "normalize_scale": True,   # speeds/accel in body-lengths per second (size- & zoom-invariant)
-    "spout": None,             # [x, y] arena landmark (px, shared across clips); enables distance-to-spout features
-    "spout_zone_bl": 2.0,      # "in zone" radius around the spout, in body lengths
-    "spout_roi": None,         # [[x,y], ...] polygon region (px, shared across clips); enables spout-ROI features
-    "cage_roi": None,          # [[x,y], ...] arena-boundary polygon (px); enables cage-ROI (wall-distance) features
-    "pairwise_distances": False,  # add ALL C(N,2) inter-keypoint distances (JABS-style, body-length-norm).
-                                  # OFF by default: 15 nodes -> 105 pairs x window = ~1680 extra columns, which
-                                  # OVERFIT on the small (10s of bouts) label sets this tool targets. Enable only
-                                  # with lots of labels / for exploratory feature-richness.
-    "feature_code_version": 2,
-}
+# What a new project starts with: the behaviours of the walkway study, each with its number key.
+# They are only a start: the page's "Edit behaviours" adds, renames, recolours and removes them.
+DEFAULT_BEHAVIORS = [
+    ("walking", "#2a78d6"), ("standing", "#7f8c9a"), ("sitting", "#8e6bbf"), ("reaching", "#e0a32e"),
+    ("grasping", "#d1342f"), ("hand flapping", "#2fa37a"), ("rocking", "#d66aa8"), ("other", "#a0835a"),
+]
+VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".mpg", ".mpeg", ".webm", ".wmv", ".m4v"}
 
-# non-blue/red so behavior chips don't collide with Happening (blue) / Not-happening (red) label colors
+# a behaviour added without a colour takes the first of these not in use
 _PALETTE = ["#e8a33d", "#7fb069", "#b07cc6", "#5fb0a8", "#d4c256",
             "#c98a5e", "#8fd0c4", "#a0d468", "#c9a0dc", "#b8a88a"]
 # hue bands (degrees) kept free for the Happening blue / Not-happening red when generating past the palette
@@ -65,7 +52,7 @@ def _generated_colors():
         if any(lo <= hue < hi for lo, hi in _RESERVED_HUES):
             continue
         r, g, b = colorsys.hls_to_rgb(hue / 360, light, 0.45)
-        yield "#{:02x}{:02x}{:02x}".format(round(r * 255), round(g * 255), round(b * 255))
+        yield f"#{round(r * 255):02x}{round(g * 255):02x}{round(b * 255):02x}"
 
 
 def pick_color(used) -> str:
@@ -83,7 +70,7 @@ def slugify(s: str) -> str:
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 # Requests and background jobs (ROI lookups, feature pre-warm) save the same project at the same time.
@@ -140,39 +127,31 @@ class Project:
         write_json_atomic(self.path / "project.json", self.manifest)
 
     # --- videos ---
-    def add_video(self, video_path: str | Path, slp_path: str | Path | None = None) -> dict:
+    def add_video(self, video_path: str | Path) -> dict:
         video_path = str(Path(video_path))
         if any(v["video_path"] == video_path for v in self.videos):
             raise ValueError("video already added")
+        if not Path(video_path).is_file():
+            raise ValueError(f"no such file: {video_path}")
         stem = slugify(Path(video_path).stem)
         existing = {v["video_id"] for v in self.videos}
         vid, i = stem, 2
         while vid in existing:
             vid, i = f"{stem}-{i}", i + 1
-        if slp_path:
-            labels = sio.load_file(str(slp_path))
-            v = labels.videos[0]
-            # the .slp may reference the video by a path that doesn't exist on this machine
-            # (e.g. an uploaded file) — repoint it at the actual video so shape/frames resolve.
-            if video_path and Path(video_path).exists():
-                try:
-                    v.replace_filename(str(video_path))
-                except Exception:
-                    pass
-        else:
-            # no poses yet (labeling-only mode, e.g. an alone-condition control video with no
-            # sDANNCE output): sio.load_file on a bare video (sleap-io >=0.9) returns a Video
-            # directly, not a Labels wrapping one -- it has no `.videos` to unwrap.
-            v = sio.load_video(video_path)
+        try:
+            info = probe(video_path)
+        except Exception as e:  # noqa: BLE001 -- not a video, or one the reader cannot open
+            raise ValueError(f"{Path(video_path).name} could not be read as a video ({e})") from None
         entry = {
             "video_id": vid,
             "video_path": video_path,
-            "slp_path": str(slp_path) if slp_path else None,
-            "n_frames": int(v.shape[0]),
-            "fps": float(v.fps or 30.0),
-            "width": int(v.shape[2]),
-            "height": int(v.shape[1]),
-            "has_poses": slp_path is not None,
+            "slp_path": None,       # laras-labeler's field for the pose file: never set here
+            "n_frames": info["n_frames"],
+            "fps": info["fps"],
+            "width": info["width"],
+            "height": info["height"],
+            "has_poses": False,
+            "exact": info["exact"],  # False: jumping in this file can land a frame off (the page says so)
         }
         self.videos.append(entry)
         self.save()
@@ -186,8 +165,8 @@ class Project:
     # labels, features and models are all still perfectly good; only the pointer to the pixels is
     # stale. So the fix is to re-point, not to re-import: match the files by name under a root the
     # user names, and rewrite the manifest.
-    MEDIA_KEYS = ("video_path", "slp_path", "playback_path")
-    _MEDIA_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".mpg", ".mpeg", ".webm", ".slp", ".h5", ".hdf5"}
+    MEDIA_KEYS = ("video_path",)
+    _MEDIA_EXTS = VIDEO_EXTS
     _SCAN_LIMIT = 300_000   # files; a lab share can be enormous and we must not hang on it
     _SCAN_DEPTH = 8
 
@@ -299,32 +278,20 @@ class Project:
         del roots[8:]
 
     def remove_video(self, video_id: str) -> bool:
-        """Drop a clip from the project: manifest entry + its derived data (labels, feature cache,
-        predictions). Uploaded media under this project is removed too, but a source video/slp that
-        lives OUTSIDE the project (e.g. on an SMB share) is never touched. Models/trainset snapshots
-        keep their historical `videos_used` — they're frozen provenance."""
+        """Drop a video from the project, with its labels. A video uploaded into this project's own
+        media/ folder is deleted with it; one that lives anywhere else is never touched."""
         v = self.video(video_id)
         if v is None:
             return False
         self.manifest["videos"] = [x for x in self.videos if x["video_id"] != video_id]
         self.save()
-        rm = lambda p: p.unlink() if p.exists() and p.is_file() else None
-        rm(self.path / "labels" / f"{video_id}.parquet")
-        rm(self.path / "features" / f"{video_id}.npy")
-        rm(self.path / "features" / f"{video_id}.meta.json")
-        preds = self.path / "predictions" / video_id
-        if preds.exists():
-            shutil.rmtree(preds, ignore_errors=True)
-        # remove uploaded media only if it's inside this project AND no remaining clip references it
-        for key in ("video_path", "slp_path"):
-            p = v.get(key)
-            if not p:
-                continue
-            pp = Path(p)
-            inside = self.path == pp.parent or self.path in pp.parents
-            still_used = any(x.get("video_path") == p or x.get("slp_path") == p for x in self.videos)
-            if inside and not still_used:
-                rm(pp)
+        lab = self.path / "labels" / f"{video_id}.parquet"
+        if lab.is_file():
+            lab.unlink()
+        pp = Path(v["video_path"])
+        inside = self.path in pp.parents
+        if inside and pp.is_file() and not any(x["video_path"] == v["video_path"] for x in self.videos):
+            pp.unlink()
         return True
 
     # --- behaviors (stable id; labels keyed by id survive rename/recolor) ---
@@ -381,27 +348,6 @@ class Project:
         self.behaviors[:] = [b for b in self.behaviors if b["id"] != bid]
         self.save()
 
-    def clone_behavior(self, bid: int) -> dict:
-        """Create a parallel copy of a behavior — same feature_set/postproc, a distinct name '(vN)' and
-        color, but ZERO labels and no model. For A/B experiments: freeze the original as a reference and
-        relabel the clone from scratch to compare how many labels reach the same performance. The source
-        (its labels + model) is untouched."""
-        import re
-        src = next((x for x in self.behaviors if x["id"] == bid), None)
-        if src is None:
-            raise KeyError(bid)
-        root = re.sub(r"\s*\(v\d+\)$", "", src["name"])
-        existing = {x["name"] for x in self.behaviors}
-        n = 2
-        while f"{root} (v{n})" in existing:
-            n += 1
-        b = self.add_behavior(f"{root} (v{n})")   # add_behavior saves + picks a fresh palette color; key=None (no dup hotkey)
-        for k in ("feature_set", "postproc"):     # copy config so it's a fair comparison; NOT labels/model
-            if src.get(k) is not None:
-                b[k] = src[k]
-        self.save()
-        return b
-
 
 class ProjectStore:
     def __init__(self, root: Path) -> None:
@@ -451,20 +397,10 @@ class ProjectStore:
             "schema_version": SCHEMA_VERSION,
             "name": name,
             "created": _now(),
-            "skeleton_roles": {},
-            "feature_config": dict(DEFAULT_FEATURE_CONFIG),
-            "behaviors": [],
+            "behaviors": [{"id": i, "name": n, "color": c, "key": str(i + 1)} for i, (n, c) in enumerate(DEFAULT_BEHAVIORS)],
             "videos": [],
         }
         write_json_atomic(path / "project.json", manifest)
         proj = Project(path)
         self._cache[pid] = proj
         return proj
-
-    def ensure_dev(self, sample_slp: Path) -> None:
-        """First-run convenience: a persistent 'dev' project seeded with the mice sample."""
-        if self._cache or not sample_slp.exists():
-            return
-        proj = self.create("Dev (mice sample)", pid="dev")
-        proj.add_video(sample_slp, sample_slp)
-        proj.add_behavior("behavior", key="1")

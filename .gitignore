@@ -4,16 +4,22 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
-
-# uv / venv
 .venv/
-uv.lock.tmp
+dist/
 
-# Project data / caches produced by laras-labeler
-*.slp
-!**/tests/**/*.slp
+# Videos and labels never belong in this repository.
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.mpg
+*.mpeg
+*.webm
+*.wmv
+*.m4v
+*.parquet
 projects/
-scratch/
+behavior-labels/
 
 # OS
 .DS_Store

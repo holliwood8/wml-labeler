@@ -105,6 +105,10 @@
   #toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); background: #262c37; border: 1px solid var(--border-strong);
            border-radius: 10px; padding: 9px 16px; z-index: 80; box-shadow: var(--shadow); max-width: 80vw; }
   #toast.bad { border-color: #a5495a; color: #ffd9de; } #toast:empty { display: none; }
+  #updateBtn.new { border-color: var(--warn); color: var(--warn); font-weight: 600; }
+  footer { max-width: 1500px; margin: 0 auto; padding: 0 20px 26px; color: var(--mute); font-size: 12.5px; display: flex; gap: 8px 14px; flex-wrap: wrap; align-items: center; }
+  footer code { color: var(--dim); font: inherit; word-break: break-all; }
+  pre.log { background: #0c0e13; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px; white-space: pre-wrap; max-height: 30vh; overflow: auto; color: var(--dim); }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -117,12 +121,15 @@
   <details class="menu" id="exportMenu" hidden>
     <summary title="Save the labels as a file you can send or open in Excel">⬇ Export</summary>
     <div class="menu-items">
-      <button id="exportCsv">Labels (CSV)<span class="sub">one row per label, for every video of this project. Opens in Excel.</span></button>
+      <button id="exportXlsx">Labels for Excel (.xlsx)<span class="sub">one row per label, for every video of this project</span></button>
+      <button id="exportCsv">Labels as CSV<span class="sub">the same list as plain text, for analysis programs</span></button>
     </div>
   </details>
+  <button id="updateBtn" title="See whether there is a newer version of the labeler, and get it">Update</button>
   <button id="helpBtn">Help</button>
 </header>
 <main id="main"></main>
+<footer id="foot"></footer>
 <div id="toast"></div>
 
 <script type="module">
@@ -202,6 +209,7 @@ function normalize(ranges) {
 // ---------------------------------------------------------------- projects
 async function boot() {
   wireHeader();
+  renderFoot(); checkUpdate(false);
   try { S.projects = await api("/projects"); }
   catch (err) { return $("main").replaceChildren(el("div", { class: "welcome" }, el("h2", {}, "The labeler is not answering"), el("p", {}, err.message))); }
   const want = new URLSearchParams(location.search).get("project") ?? store.get("project");
@@ -228,6 +236,7 @@ function renderWelcome() {
 
 async function openProject(pid) {
   stop();
+  await saving;
   S.project = await api(`/projects/${encodeURIComponent(pid)}`);
   S.pid = pid; store.set("project", pid);
   S.vid = null; S.video = null; S.bouts = {}; S.sel = null; S.pending.clear(); S.undo = []; S.redo = [];
@@ -251,7 +260,12 @@ function wireHeader() {
     });
     name.focus();
   });
-  $("exportCsv").addEventListener("click", () => { $("exportMenu").open = false; location.assign(`/api/projects/${encodeURIComponent(S.pid)}/labels.csv`); });
+  for (const ext of ["csv", "xlsx"]) $(ext === "csv" ? "exportCsv" : "exportXlsx").addEventListener("click", async () => {
+    $("exportMenu").open = false;
+    await saving;   // a change still on its way to the disk is in the file
+    location.assign(`/api/projects/${encodeURIComponent(S.pid)}/labels.${ext}`);
+  });
+  $("updateBtn").addEventListener("click", updateDialog);
   $("helpBtn").addEventListener("click", helpDialog);
   document.addEventListener("click", (e) => { for (const m of document.querySelectorAll("details.menu[open]")) if (!m.contains(e.target)) m.open = false; });
 }
@@ -314,11 +328,18 @@ function renderProject() {
 
 function renderVideoBar() {
   const vs = S.project.videos;
-  R.pick.replaceChildren(...vs.map((v) => el("option", { value: v.video_id },
-    `${v.name}${v.bouts ? `  ·  ${v.bouts} label${v.bouts === 1 ? "" : "s"}` : ""}${v.missing ? "  ·  ⚠ file not found" : ""}`)));
+  // videos added as a folder know their participant, session, trial: the list is grouped by participant
+  const option = (v) => el("option", { value: v.video_id },
+    `${[v.fields?.session, v.fields?.trial].filter(Boolean).map((x) => `${x} · `).join("")}${v.name}${v.bouts ? `  ·  ${v.bouts} label${v.bouts === 1 ? "" : "s"}` : ""}${v.missing ? "  ·  ⚠ file not found" : ""}`);
+  if (vs.some((v) => v.fields?.participant)) {
+    const groups = new Map();
+    for (const v of vs) { const k = v.fields?.participant ?? "Other videos"; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(v); }
+    R.pick.replaceChildren(...[...groups].map(([k, list]) => el("optgroup", { label: k }, ...list.map(option))));
+  } else R.pick.replaceChildren(...vs.map(option));
   if (S.vid) R.pick.value = S.vid;
-  const i = vs.findIndex((v) => v.video_id === S.vid);
-  R.pos.textContent = vs.length > 1 ? `${i + 1} / ${vs.length}` : "";
+  const i = vs.findIndex((v) => v.video_id === S.vid), f = vs[i]?.fields ?? {};
+  const what = [f.participant, f.session, f.trial, f.view].filter(Boolean).join(" › ");
+  R.pos.textContent = [vs.length > 1 ? `${i + 1} / ${vs.length}` : "", what].filter(Boolean).join("   ·   ");
   R.prev.disabled = i <= 0; R.next.disabled = i < 0 || i >= vs.length - 1;
 }
 const stepVideo = (d) => { const vs = S.project.videos, i = vs.findIndex((v) => v.video_id === S.vid) + d; if (vs[i]) openVideo(vs[i].video_id); };
@@ -355,6 +376,7 @@ const frameUrl = (i) => `/api/projects/${encodeURIComponent(S.pid)}/frame/${enco
 
 async function openVideo(vid) {
   stop();
+  await saving;   // what was changed on the video being left is saved before the next one opens
   const v = S.project.videos.find((x) => x.video_id === vid);
   if (!v) return;
   gen++; frames.clear();
@@ -365,7 +387,7 @@ async function openVideo(vid) {
   R.canvas.width = Math.round(v.width * scale); R.canvas.height = Math.round(v.height * scale);
   R.frameBox.max = String(v.n_frames - 1);
   R.note.textContent = v.missing ? "This video's file is not where it was, so it cannot be shown. Its labels are safe: use “Find the videos…” above." : "";
-  if (!v.missing && v.exact === false) toast("In this video's format, jumping around can show a picture one frame off. For exact labels, ask for it as an .mp4 file.", true, 12000);
+  if (!v.missing && v.exact === false) toast("This video's format cannot be jumped around in, so the labeler reads it from its beginning each time you go back. Labels are exact, but going back is slow in a long video. A copy of the video saved as .mp4 is fast.", false, 12000);
   try { S.bouts = await api(`/projects/${encodeURIComponent(S.pid)}/labels/${encodeURIComponent(vid)}`); }
   catch (err) { S.bouts = {}; toast(err.message, true); }
   saved("", "");
@@ -440,7 +462,15 @@ function tick(now) {
 
 // ---------------------------------------------------------------- changing labels
 // Every change replaces whole rows (a behaviour's labels on this video), so Undo puts rows back as they were.
-async function commit(what, changes) {
+// Changes are made one after the other: the next one starts from the labels the one before left,
+// and never reaches the disk at the same moment.
+let saving = Promise.resolve();
+const inTurn = (fn) => (...args) => (saving = saving.then(() => fn(...args), () => fn(...args)));
+const undo = inTurn(undoNow), redo = inTurn(redoNow);
+// a change belongs to the video it was made on: if another video is on screen when its turn comes, it is dropped
+const commit = (what, changes) => { const on = S.vid; return inTurn(async () => S.vid === on && commitNow(what, changes))(); };
+async function commitNow(what, changes) {
+  changes = changes.map((c) => ({ bid: c.bid, after: typeof c.after === "function" ? c.after(lane(c.bid)) : c.after }));
   const lanes = changes.map(({ bid, after }) => ({ bid, before: lane(bid).map((r) => [...r]), after: normalize(after) }))
     .filter((c) => JSON.stringify(c.before) !== JSON.stringify(c.after));
   if (!lanes.length) return false;
@@ -461,13 +491,13 @@ async function write(lanes, side) {
   S.video.bouts = allBouts().length; renderVideoBar();
   return true;
 }
-async function undo() {
+async function undoNow() {
   const u = S.undo.pop();
   if (!u) return;
   if (await write(u.lanes, "before")) { S.redo.push(u); S.sel = null; saved("good", `Undone: ${u.what}`); } else S.undo.push(u);
   renderSide(); drawTimeline();
 }
-async function redo() {
+async function redoNow() {
   const u = S.redo.pop();
   if (!u) return;
   if (await write(u.lanes, "after")) { S.undo.push(u); S.sel = null; saved("good", `Redone: ${u.what}`); } else S.redo.push(u);
@@ -478,26 +508,26 @@ const boutAt = (bid, f) => { const r = lane(bid).find(([s, e]) => f >= s && f < 
 
 async function addBout(bid, a, b) {
   const s = Math.max(0, Math.min(a, b)), e = Math.min(N(), Math.max(a, b) + 1);
-  if (await commit(`${behavior(bid).name} ${fmt(s)} to ${fmt(e)}`, [{ bid, after: [...lane(bid), [s, e]] }])) { S.sel = boutAt(bid, s); renderSide(); drawTimeline(); }
+  if (await commit(`${behavior(bid).name} ${fmt(s)} to ${fmt(e)}`, [{ bid, after: (now) => [...now, [s, e]] }])) { S.sel = boutAt(bid, s); renderSide(); drawTimeline(); }
 }
 async function removeSel() {
   const x = S.sel;
   if (!x) return;
-  if (await commit(`removed ${behavior(x.bid).name} at ${fmt(x.s)}`, [{ bid: x.bid, after: lane(x.bid).filter(([s, e]) => !(s === x.s && e === x.e)) }])) { S.sel = null; renderSide(); drawTimeline(); }
+  if (await commit(`removed ${behavior(x.bid).name} at ${fmt(x.s)}`, [{ bid: x.bid, after: (now) => now.filter(([s, e]) => !(s === x.s && e === x.e)) }])) { S.sel = null; renderSide(); drawTimeline(); }
 }
 async function resizeSel(s, e) {
   const x = S.sel;
   if (!x) return;
   s = Math.max(0, Math.min(N() - 1, Math.round(s))); e = Math.max(s + 1, Math.min(N(), Math.round(e)));
   if (s === x.s && e === x.e) return;
-  const rest = lane(x.bid).filter(([a, b]) => !(a === x.s && b === x.e));
-  if (await commit(`${behavior(x.bid).name} now ${fmt(s)} to ${fmt(e)}`, [{ bid: x.bid, after: [...rest, [s, e]] }])) { S.sel = boutAt(x.bid, s); renderSide(); drawTimeline(); }
+  const moved = (now) => [...now.filter(([a, b]) => !(a === x.s && b === x.e)), [s, e]];
+  if (await commit(`${behavior(x.bid).name} now ${fmt(s)} to ${fmt(e)}`, [{ bid: x.bid, after: moved }])) { S.sel = boutAt(x.bid, s); renderSide(); drawTimeline(); }
 }
 async function rebehaveSel(to) {
   const x = S.sel;
   if (!x || to === x.bid) return;
   const ok = await commit(`${behavior(x.bid).name} changed to ${behavior(to).name}`, [
-    { bid: x.bid, after: lane(x.bid).filter(([s, e]) => !(s === x.s && e === x.e)) }, { bid: to, after: [...lane(to), [x.s, x.e]] }]);
+    { bid: x.bid, after: (now) => now.filter(([s, e]) => !(s === x.s && e === x.e)) }, { bid: to, after: (now) => [...now, [x.s, x.e]] }]);
   if (ok) { S.sel = boutAt(to, x.s); renderSide(); drawTimeline(); }
 }
 // a behaviour's key or chip: the first press starts a label here, the second ends it here
@@ -736,7 +766,7 @@ function addVideosDialog() {
   const have = new Set(S.project.videos.map((v) => v.video_path));
   let okBtn, shown = [];
   const refresh = () => { okBtn.textContent = chosen.size ? `Add ${chosen.size} video${chosen.size === 1 ? "" : "s"}` : "Add videos"; okBtn.disabled = !chosen.size; };
-  browser("Add videos", "Go to the folder that holds your videos and tick the ones to label. They stay where they are: nothing is copied or changed.",
+  browser("Add videos", "Go to the folder that holds your videos. Tick the ones to label, or add the whole folder you are in: one trial's, one participant's or a whole study's, with the folders inside it. Videos stay where they are: nothing is copied or changed.",
     (state, close) => {
       const err = el("span", { class: "err" });
       okBtn = el("button", { class: "primary", disabled: true, onclick: async () => {
@@ -752,7 +782,8 @@ function addVideosDialog() {
         } catch (e) { err.textContent = e.message; okBtn.disabled = false; }
       } }, "Add videos");
       const all = el("button", { onclick: () => { for (const v of shown) chosen.set(v.path, v.name); for (const c of document.querySelectorAll(".fp-list input[type=checkbox]")) c.checked = true; refresh(); } }, "Tick all in this folder");
-      return el("div", { class: "foot" }, err, all, el("button", { onclick: close }, "Cancel"), okBtn);
+      const whole = el("button", { title: "Every video in this folder and in the folders inside it", onclick: () => { close(); folderPreview(state.path); } }, "Add this whole folder…");
+      return el("div", { class: "foot" }, err, whole, all, el("button", { onclick: close }, "Cancel"), okBtn);
     },
     (r, list) => {
       shown = r.videos.filter((v) => !have.has(v.path));
@@ -764,6 +795,60 @@ function addVideosDialog() {
       if (!r.videos.length && !r.folders.length) list.append(el("div", { class: "muted" }, "No folders or videos here."));
       else if (!r.videos.length) list.append(el("div", { class: "muted" }, "No videos in this folder: open one of the folders above."));
     });
+}
+// A whole folder: show what the labeler makes of it (whose videos, which sessions and trials), let the
+// person correct that, then add every video with what it is.
+async function folderPreview(path) {
+  const ask = { path, root_role: "", roles: null, from_names: true };
+  const body = el("div", {}), err = el("span", { class: "err" });
+  const ok = el("button", { class: "primary", disabled: true }, "Add videos");
+  const o = overlay(el("h3", {}, "Add a whole folder"), el("div", { class: "fp-path" }, path), body,
+    el("div", { class: "foot" }, err, el("button", { onclick: () => { o.remove(); addVideosDialog(); } }, "Back"), el("button", { onclick: () => o.remove() }, "Cancel"), ok));
+  const WORD = { participant: "participant", session: "session", trial: "trial", group: "group" };
+  const many = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+  const pick = (value, options, onchange) => el("select", { onchange: (e) => onchange(e.target.value) }, ...options.map(([v, t]) => el("option", { value: v, selected: v === value }, t)));
+  const show = async () => {
+    let r;
+    body.replaceChildren(el("div", { class: "sub" }, "Looking through the folder…")); ok.disabled = true; err.textContent = "";
+    try { r = await api("/scan", { method: "POST", json: ask }); } catch (e) { return body.replaceChildren(el("div", { class: "sub" }, e.message)); }
+    ask.root_role = r.root_role ?? "none"; ask.roles = r.levels.map((l) => l.role);
+    const c = r.count, parts = [];
+    for (const k of ["participant", "session", "trial"]) if (c[k]) parts.push(many(c[k], WORD[k]));
+    const one = { participant: "one participant's folder", session: "one session's folder", trial: "one trial's folder", study: "a study's folder", videos: "a folder of videos" }[r.kind];
+    const upper = Object.entries(r.above).map(([k, v]) => `${WORD[k]} ${v}`).join(", ");
+    const levelRows = [
+      el("tr", {}, el("td", { class: "muted" }, "This folder"), el("td", {}, el("b", {}, r.root_name)),
+        el("td", {}, pick(r.root_role ?? "none", [["none", "holds the others (a study, a set)"], ["participant", "is one participant"], ["session", "is one session"], ["trial", "is one trial"]], (v) => { ask.root_role = v; ask.roles = null; show(); }))),
+      ...r.levels.map((l, i) => el("tr", {},
+        el("td", { class: "muted" }, `Folders ${i + 1} level${i ? "s" : ""} inside`), el("td", {}, `${l.examples.join(", ")}${l.n > l.examples.length ? `, … (${l.n})` : ""}`),
+        el("td", {}, pick(l.role, [["participant", "are participants"], ["session", "are sessions"], ["trial", "are trials"], ["group", "are another grouping (kept)"], ["ignore", "say nothing (left out)"]], (v) => { ask.roles[i] = v; show(); }))))];
+    const cols = ["participant", "session", "trial", "view", "group"].filter((k) => c[k]);
+    const sample = [...r.videos.slice(0, 5), ...(r.videos.length > 6 ? [null] : []), ...r.videos.slice(Math.max(5, r.videos.length - 1))];
+    body.replaceChildren(
+      el("div", { class: "sub", style: "color: var(--text)" }, `This looks like ${one}: ${[...parts, many(r.n_videos, "video")].join(", ")}.`, upper ? ` It is inside ${upper}.` : ""),
+      el("div", { class: "sub" }, "Check that the labeler read the folders right, and correct it if not. This is saved with every label, as columns of the export."),
+      el("table", { class: "beh" }, ...levelRows),
+      r.names_say_something || !ask.from_names ? el("label", { class: "sub", style: "display: block; margin-top: 10px; cursor: pointer" },
+        el("input", { type: "checkbox", checked: ask.from_names, onchange: (e) => { ask.from_names = e.target.checked; show(); } }), " Also read the participant, session, trial and camera view from the videos' names") : null,
+      el("div", { class: "fp-list", style: "margin-top: 12px; max-height: 30vh" },
+        el("div", { class: "muted" }, el("span", { style: "flex: 2" }, "video"), ...cols.map((k) => el("span", { style: "flex: 1" }, k))),
+        ...sample.map((v) => v ? el("div", {}, el("span", { style: "flex: 2; word-break: break-all" }, v.rel), ...cols.map((k) => el("span", { style: "flex: 1" }, v.fields[k] ?? "–")))
+          : el("div", { class: "muted" }, `… ${r.videos.length - 6} more …`))));
+    ok.textContent = `Add ${many(r.n_videos, "video")}`; ok.disabled = false;
+  };
+  ok.onclick = async () => {
+    ok.disabled = true; err.textContent = ""; ok.textContent = "Adding… (a moment per video)";
+    try {
+      const r = await api(`/projects/${encodeURIComponent(S.pid)}/folders`, { method: "POST", json: ask });
+      o.remove();
+      const note = [`Added ${many(r.added.length, "video")}`, r.already ? `${r.already} were already in the project` : "", r.skipped.length ? `${r.skipped.length} could not be added: ${r.skipped[0].why}` : ""].filter(Boolean).join("; ");
+      toast(`${note}.`, r.skipped.length > 0, 9000);
+      const first = r.added[0]?.video_id;
+      await openProject(S.pid);
+      if (first) await openVideo(first);
+    } catch (e) { err.textContent = e.message; ok.disabled = false; ok.textContent = "Add videos"; }
+  };
+  await show();
 }
 function removeVideoDialog() {
   const v = S.video;
@@ -835,6 +920,64 @@ function helpDialog() {
     el("div", { class: "sub", style: "margin-top: 12px" }, "With the mouse: drag along a behaviour's row to mark a label; click a label to select it; drag its edge to move its start or end. Roll the mouse wheel over the rows to zoom in time (with Shift: move sideways); double-click the seconds ruler to see the whole video again."),
     el("div", { class: "sub" }, "To send your labels: ⬇ Export, top right, saves them as one file (CSV) that opens in Excel."),
     el("div", { class: "foot" }, el("button", { class: "primary", onclick: () => o.remove() }, "Close")));
+}
+
+// ---------------------------------------------------------------- where the labels are, and the version
+let INFO = null;
+async function renderFoot() {
+  try { INFO = await api("/info"); } catch { return; }
+  const open = el("button", { class: "link", title: "Show this folder in a window", onclick: async () => {
+    try { await api("/open-folder", { method: "POST", json: { confirm: true } }); } catch (e) { toast(e.message, true, 9000); } } }, "Open this folder");
+  $("foot").replaceChildren(
+    el("span", {}, "Your labels are kept in ", el("code", {}, INFO.projects_root), " "), open,
+    el("span", {}, `Each project's folder there has a ${INFO.saved_copy} that is always up to date.`),
+    el("span", { style: "flex: 1" }),
+    el("span", { title: INFO.commit ?? "" }, `wml-labeler ${INFO.version}${INFO.commit ? ` (${INFO.commit.slice(0, 7)})` : ""}`));
+}
+// Is there a newer version? Asked quietly when the page opens (the server asks at most once an hour).
+async function checkUpdate(fresh) {
+  let u;
+  try { u = await api(`/update${fresh ? "?fresh=true" : ""}`); } catch { return null; }
+  const b = $("updateBtn");
+  b.classList.toggle("new", u.available); b.textContent = u.available ? "⬆ Update available" : "Update";
+  return u;
+}
+async function updateDialog() {
+  const body = el("div", { class: "sub" }, "Asking whether there is a newer version…");
+  const foot = el("div", { class: "foot" }, el("button", { onclick: () => o.remove() }, "Close"));
+  const o = overlay(el("h3", {}, "Update the labeler"), body, foot);
+  const u = await checkUpdate(true);
+  const mine = u?.commit ? ` (${u.commit.slice(0, 7)})` : "";
+  if (!u) return body.replaceChildren("The labeler is not answering.");
+  if (!u.commit) return body.replaceChildren(u.why);
+  if (!u.newest) return body.replaceChildren(u.why || "Could not ask whether there is a newer version.", ` You have version ${u.version}${mine}.`);
+  if (!u.available) return body.replaceChildren(`You have the newest version: ${u.version}${mine}.`);
+  if (!u.can_update) return body.replaceChildren(`There is a newer version (${u.newest.slice(0, 7)}; you have ${u.commit.slice(0, 7)}). ${u.why}`);
+  body.replaceChildren(`There is a newer version (${u.newest.slice(0, 7)}; you have ${u.commit.slice(0, 7)}). `,
+    "Updating takes about a minute and needs the internet. The labeler stops, updates and starts again by itself, and this page comes back. Your labels and videos are not touched.");
+  const go = el("button", { class: "primary", onclick: async () => {
+    go.disabled = true;
+    try { await saving; await api("/update", { method: "POST", json: { confirm: true } }); }
+    catch (e) { go.disabled = false; return body.replaceChildren(`The update could not start: ${e.message}`); }
+    foot.replaceChildren();
+    body.replaceChildren("Updating… keep this page open. It comes back by itself when the labeler has started again.");
+    const until = Date.now() + 240000;
+    let down = false;
+    while (Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 1500));
+      let now = null;
+      try { now = await (await fetch("/api/update")).json(); } catch { down = true; continue; }
+      if (now.commit && now.commit !== u.commit) { body.replaceChildren("Updated. Opening the new version…"); return setTimeout(() => location.reload(), 800); }
+      if (down) {   // it stopped and came back the same: the upgrade did not go through
+        body.replaceChildren("The labeler started again, but it is still the version you had: the update did not work (often: no internet). Nothing was lost. The end of the update's log:",
+          el("pre", { class: "log" }, now.log || "(empty)"));
+        return foot.replaceChildren(el("button", { onclick: () => o.remove() }, "Close"));
+      }
+    }
+    body.replaceChildren("The labeler has not come back. Double-click its icon on the desktop to start it again. Nothing was lost; if it is still the old version, the file update.log in your labels folder says why.");
+    foot.replaceChildren(el("button", { onclick: () => o.remove() }, "Close"));
+  } }, "Update now");
+  foot.prepend(go);
 }
 
 boot();

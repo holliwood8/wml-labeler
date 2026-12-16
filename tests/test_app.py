@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import subprocess
+import sys
+import threading
+import time
 
 import cv2
 import imageio_ffmpeg
@@ -17,6 +21,7 @@ from wml_labeler.config import Settings
 from wml_labeler.project import DEFAULT_BEHAVIORS, ProjectStore
 
 N, H, W, BITS = 90, 64, 96, 8
+LONG = 250   # frames of the videos that cannot be jumped in (their fault shows further in than 90)
 #: one file per format a lab is likely to have: name -> how ffmpeg encodes it
 FORMATS = {
     "walk_frontal.mp4": ["-c:v", "libx264", "-pix_fmt", "yuv420p"],
@@ -27,6 +32,8 @@ FORMATS = {
     "phone.mov": ["-c:v", "libx264", "-pix_fmt", "yuv420p"],
     "player.wmv": ["-c:v", "wmv2", "-b:v", "2M"],                        # a screen capture of a player
 }
+#: formats that cannot be jumped in: the labeler must notice, and still give the right frames
+NO_JUMP = {"camcorder.mpg": ["-c:v", "mpeg2video", "-q:v", "3", "-g", "15", "-bf", "2"]}
 
 
 def numbered(n: int = N) -> np.ndarray:
@@ -50,9 +57,10 @@ def videos(tmp_path_factory):
     d = tmp_path_factory.mktemp("videos")
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
     paths = {}
-    for name, codec in FORMATS.items():
+    for name, codec in {**FORMATS, **NO_JUMP}.items():
+        n = LONG if name in NO_JUMP else N
         subprocess.run([ffmpeg, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", "30", "-i", "-",
-                        *codec, str(d / name)], input=numbered().tobytes(), check=True)
+                        *codec, str(d / name)], input=numbered(n).tobytes(), check=True)
         paths[name] = d / name
     (d / "notes.txt").write_text("not a video")
     (d / "walk_footfalls.csv").write_text("a,b\n1,2\n")
@@ -146,8 +154,8 @@ def test_labels_survive_a_restart_and_the_csv_has_a_row_per_label(tmp_path, vide
     client = TestClient(create_app(Settings(projects_root=root), ProjectStore(root)))   # a fresh start on the same folder
     assert client.get(f"/api/projects/{pid}/labels/{a}").json()["0"] == [[30, 60]]
     r = client.get(f"/api/projects/{pid}/labels.csv")
-    assert "attachment" in r.headers["content-disposition"] and "Gait_study-labels.csv" in r.headers["content-disposition"]
-    rows = list(csv.DictReader(io.StringIO(r.text)))
+    assert "attachment" in r.headers["content-disposition"] and f"Gait_study-labels-{time.strftime('%Y-%m-%d')}.csv" in r.headers["content-disposition"]
+    rows = list(csv.DictReader(io.StringIO(r.content.decode("utf-8-sig"))))
     assert [(x["video"], x["behavior"], x["start_frame"], x["end_frame"], x["start_sec"], x["end_sec"], x["duration_sec"]) for x in rows] == [
         ("walk_frontal.mp4", "walking", "30", "60", "1.0", "2.0", "1.0"), ("walk_sagittal.avi", "hand flapping", "0", "15", "0.0", "0.5", "0.5")]
 
@@ -196,7 +204,7 @@ def test_the_folder_window_shows_folders_and_videos_only(client, videos):
     (d / "sub").mkdir(exist_ok=True)
     (d / ".hidden").mkdir(exist_ok=True)
     r = client.get("/api/browse", params={"path": str(d)}).json()
-    assert r["folders"] == ["sub"] and [v["name"] for v in r["videos"]] == sorted(FORMATS, key=str.lower)
+    assert r["folders"] == ["sub"] and [v["name"] for v in r["videos"]] == sorted({**FORMATS, **NO_JUMP}, key=str.lower)
     assert r["parent"] == str(d.parent) and r["places"][0]["name"] == "Home"
     assert client.get("/api/browse", params={"path": str(d / "nope")}).status_code == 404
     assert client.get("/api/browse").status_code == 200   # no path: the home folder
@@ -205,6 +213,228 @@ def test_the_folder_window_shows_folders_and_videos_only(client, videos):
 def test_the_page_is_served_and_never_cached(client):
     r = client.get("/")
     assert r.status_code == 200 and "wml-labeler" in r.text and r.headers["cache-control"] == "no-cache"
+
+
+# ---------------------------------------------------------------- what must never lose or mix up work
+def test_a_video_that_cannot_be_jumped_in_is_noticed_and_still_gives_the_right_frames(client, videos):
+    pid, (vid,) = project(client, videos, ("camcorder.mpg",))
+    v = client.get(f"/api/projects/{pid}").json()["videos"][0]
+    assert v["exact"] is False and v["n_frames"] == LONG   # counted, not the file's own guess
+    for i in (0, 200, 57, 199, 198, 249, 3, 120, 121, 119):   # back and forth: back means from the beginning again
+        assert read_number(client.get(f"/api/projects/{pid}/frame/{vid}/{i}.jpg").content) == i
+    assert client.get(f"/api/projects/{pid}/frame/{vid}/{LONG}.jpg").status_code == 404
+
+
+def test_changes_made_at_the_same_moment_are_all_kept(tmp_path, videos):
+    root = tmp_path / "projects"
+    client = TestClient(create_app(Settings(projects_root=root), ProjectStore(root)))
+    pid, (vid,) = project(client, videos)
+    url = f"/api/projects/{pid}/labels/{vid}"
+    for _ in range(8):
+        for b in range(8):
+            client.put(f"{url}/lane", json={"behavior_id": b, "bouts": []})
+        go = lambda b: client.put(f"{url}/lane", json={"behavior_id": b, "bouts": [[10 + b, 60 + b]]})
+        threads = [threading.Thread(target=go, args=(b,)) for b in range(8)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        on_disk = TestClient(create_app(Settings(projects_root=root), ProjectStore(root))).get(url).json()
+        assert on_disk == {str(b): [[10 + b, 60 + b]] for b in range(8)}
+    assert not list((root / pid / "labels").glob(".*"))   # no half-written file is left behind
+
+
+def test_removing_a_video_never_deletes_its_file_even_inside_the_labels_folder(tmp_path, videos):
+    _d, paths = videos
+    root = tmp_path / "projects"
+    client = TestClient(create_app(Settings(projects_root=root), ProjectStore(root)))
+    pid = client.post("/api/projects", json={"name": "p"}).json()["pid"]
+    inside = root / pid / "videos" / "clip.mp4"
+    inside.parent.mkdir()
+    inside.write_bytes(paths["walk_frontal.mp4"].read_bytes())
+    vid = client.post(f"/api/projects/{pid}/videos", json={"paths": [str(inside)]}).json()["added"][0]["video_id"]
+    assert client.delete(f"/api/projects/{pid}/videos/{vid}").json() == {"ok": True}
+    assert inside.is_file()
+
+
+def test_two_videos_of_the_same_name_are_told_apart_when_they_move(client, videos, tmp_path):
+    _d, paths = videos
+    a, b = tmp_path / "data" / "patient01" / "walk.mp4", tmp_path / "data" / "patient02" / "walk.mp4"
+    for f, src in ((a, "walk_frontal.mp4"), (b, "phone.mov")):
+        f.parent.mkdir(parents=True)
+        f.write_bytes(paths[src].read_bytes())
+    pid = client.post("/api/projects", json={"name": "p"}).json()["pid"]
+    va, vb = (v["video_id"] for v in client.post(f"/api/projects/{pid}/videos", json={"paths": [str(a), str(b)]}).json()["added"])
+    client.put(f"/api/projects/{pid}/labels/{va}", json=[{"behavior_id": 0, "start": 1, "end": 5}])
+    client.put(f"/api/projects/{pid}/labels/{vb}", json=[{"behavior_id": 1, "start": 50, "end": 70}])
+    rows = list(csv.DictReader(io.StringIO(client.get(f"/api/projects/{pid}/labels.csv").content.decode("utf-8-sig"))))
+    assert [(r["video"], r["video_folder"]) for r in rows] == [("walk.mp4", str(a.parent)), ("walk.mp4", str(b.parent))]
+    (tmp_path / "data").rename(tmp_path / "moved")
+    assert client.post(f"/api/projects/{pid}/media/relink", json={"root": str(tmp_path / "moved")}).json() == {"found": 2, "still_missing": 0}
+    now = {v["video_id"]: v["video_path"] for v in client.get(f"/api/projects/{pid}").json()["videos"]}
+    assert now == {va: str(tmp_path / "moved" / "patient01" / "walk.mp4"), vb: str(tmp_path / "moved" / "patient02" / "walk.mp4")}
+    # put in one folder under one name, nothing says which video the file is: neither is pointed at it
+    (tmp_path / "moved").rename(tmp_path / "gone")
+    flat = tmp_path / "flat"
+    flat.mkdir()
+    (flat / "walk.mp4").write_bytes(paths["walk_frontal.mp4"].read_bytes())
+    assert client.post(f"/api/projects/{pid}/media/relink", json={"root": str(flat)}).json() == {"found": 0, "still_missing": 2}
+
+
+def test_the_export_has_any_alphabet_in_its_name_and_excel_reads_its_accents(tmp_path, videos):
+    from openpyxl import load_workbook
+
+    _d, paths = videos
+    root = tmp_path / "projects"
+    client = TestClient(create_app(Settings(projects_root=root), ProjectStore(root)))
+    pid = client.post("/api/projects", json={"name": "Študija hoje 步态"}).json()["pid"]
+    vid = client.post(f"/api/projects/{pid}/videos", json={"paths": [str(paths["walk_frontal.mp4"])]}).json()["added"][0]["video_id"]
+    bid = client.post(f"/api/projects/{pid}/behaviors", json={"name": "balancé"}).json()["id"]
+    client.put(f"/api/projects/{pid}/labels/{vid}", json=[{"behavior_id": bid, "start": 3, "end": 9}])
+    r = client.get(f"/api/projects/{pid}/labels.csv")
+    day = time.strftime("%Y-%m-%d")
+    assert r.status_code == 200 and r.content.startswith(b"\xef\xbb\xbf") and "balancé" in r.content.decode("utf-8-sig")
+    assert f'filename="_tudija_hoje___-labels-{day}.csv"' in r.headers["content-disposition"]
+    assert "filename*=UTF-8''%C5%A0tudija_hoje_%E6%AD%A5%E6%80%81-labels-" in r.headers["content-disposition"]
+    x = client.get(f"/api/projects/{pid}/labels.xlsx")
+    sheet = list(load_workbook(io.BytesIO(x.content)).active.values)
+    row = dict(zip(sheet[0], sheet[1], strict=True))
+    assert (row["video"], row["behavior"], row["start_frame"], row["end_frame"], row["start_sec"]) == ("walk_frontal.mp4", "balancé", 3, 9, 0.1)
+    # the copy kept in the project's folder is the export, after every change
+    copy = root / pid / "labels.csv"
+    assert copy.read_bytes() == r.content
+    client.put(f"/api/projects/{pid}/labels/{vid}/lane", json={"behavior_id": bid, "bouts": []})
+    assert len(copy.read_text(encoding="utf-8-sig").splitlines()) == 1
+
+
+def test_a_labels_folder_is_one_labelers_at_a_time(tmp_path):
+    from wml_labeler.lock import FolderInUse, FolderLock
+
+    mine = FolderLock(tmp_path)
+    mine.acquire(8770)
+    with pytest.raises(FolderInUse) as e:      # a second labeler on this computer is sent to the first
+        FolderLock(tmp_path).acquire(9999)
+    assert e.value.here and e.value.url == "http://127.0.0.1:8770/"
+    code = "import sys; from pathlib import Path; from wml_labeler.lock import FolderLock, FolderInUse\ntry: FolderLock(Path(sys.argv[1])).acquire(1)\nexcept FolderInUse: sys.exit(7)"
+    assert subprocess.run([sys.executable, "-c", code, str(tmp_path)], check=False).returncode == 7   # another program too
+    mine.release()
+    # held on another computer (a shared drive): refused while its note is fresh, taken once it is old
+    note = tmp_path / ".wml-labeler.json"
+    note.write_text(json.dumps({"host": "ward-pc-3", "user": "ana", "pid": 1, "port": 8770, "time": time.time()}))
+    with pytest.raises(FolderInUse) as e:
+        FolderLock(tmp_path).acquire(8770)
+    assert not e.value.here and e.value.url is None and "ward-pc-3 by ana" in e.value.message()
+    note.write_text(json.dumps({"host": "ward-pc-3", "pid": 1, "time": time.time() - 600}))
+    again = FolderLock(tmp_path)
+    again.acquire(8770)
+    again.release()
+    assert not note.exists()
+
+
+# ---------------------------------------------------------------- a whole folder
+def tree(top, videos, files):
+    _d, paths = videos
+    for f in files:
+        (top / f).parent.mkdir(parents=True, exist_ok=True)
+        (top / f).write_bytes(paths["walk_frontal.mp4"].read_bytes())
+    return top
+
+
+def test_a_folder_is_read_for_what_it_is_a_study_a_participant_a_trial_or_loose_videos(tmp_path, videos, client):
+    study = tree(tmp_path / "Gait study", videos, [f"{p}/{v}/{t}/{c}.mp4" for p in ("P01", "P02") for v in ("visit1", "visit2")
+                                                    for t in ("trial_01", "trial_02") for c in ("frontal", "sagittal")])
+    scan = lambda path, **kw: client.post("/api/scan", json={"path": str(path), **kw}).json()
+    r = scan(study)
+    assert (r["kind"], r["root_role"], [x["role"] for x in r["levels"]], r["n_videos"]) == ("study", None, ["participant", "session", "trial"], 16)
+    assert r["count"] == {"participant": 2, "session": 4, "trial": 8, "view": 2, "group": 0}
+    assert r["videos"][0] == {"path": str(study / "P01/visit1/trial_01/frontal.mp4"), "rel": "P01/visit1/trial_01/frontal.mp4", "name": "frontal.mp4",
+                              "video_id": "p01-visit1-trial_01-frontal", "fields": {"participant": "P01", "session": "visit1", "trial": "trial_01", "view": "frontal"}}
+    # one participant's folder, and one trial's: the folders above say whose
+    r = scan(study / "P02")
+    assert (r["kind"], [x["role"] for x in r["levels"]], r["videos"][0]["fields"]["participant"]) == ("participant", ["session", "trial"], "P02")
+    r = scan(study / "P02" / "visit2" / "trial_01")
+    assert (r["kind"], r["levels"], r["above"]) == ("trial", [], {"session": "visit2", "participant": "P02"})
+    assert r["videos"][1] == {"path": str(study / "P02/visit2/trial_01/sagittal.mp4"), "rel": "sagittal.mp4", "name": "sagittal.mp4", "video_id": "p02-visit2-trial_01-sagittal",
+                              "fields": {"session": "visit2", "participant": "P02", "trial": "trial_01", "view": "sagittal"}}
+    # loose videos whose names say it; names that say nothing; folders that say nothing
+    flat = tree(tmp_path / "flat", videos, ["P01_T1_front.mp4", "P01_T2_front.mp4", "P02_T1_front.mp4"])
+    r = scan(flat)
+    assert r["kind"] == "videos" and r["names_say_something"] and r["videos"][2]["fields"] == {"participant": "P02", "trial": "T1", "view": "front"}
+    assert scan(flat, from_names=False)["videos"][2]["fields"] == {}
+    named = tree(tmp_path / "people", videos, ["anna/walk1/a.mp4", "anna/walk2/a.mp4", "ben/walk1/a.mp4"])
+    assert [x["role"] for x in scan(named)["levels"]] == ["participant", "trial"]            # by position: outermost, deepest
+    odd = tree(tmp_path / "odd", videos, ["videos/S01/x.mp4", "videos/S02/x.mp4"])
+    assert [x["role"] for x in scan(odd)["levels"]] == ["ignore", "participant"]
+    # the person's corrections win
+    r = scan(named, root_role="none", roles=["group", "session"])
+    assert r["videos"][0]["fields"] == {"session": "walk1", "group": "anna"}
+    assert client.post("/api/scan", json={"path": str(tmp_path / "nowhere")}).status_code == 400
+    (tmp_path / "empty").mkdir()
+    assert "no videos" in client.post("/api/scan", json={"path": str(tmp_path / "empty")}).json()["detail"]
+
+
+def test_a_folder_is_added_whole_its_structure_is_in_the_export_and_it_is_found_again_when_moved(tmp_path, videos, client):
+    study = tree(tmp_path / "Gait study", videos, [f"{p}/{t}/walk.mp4" for p in ("P01", "P02") for t in ("trial_01", "trial_02")])
+    pid = client.post("/api/projects", json={"name": "p"}).json()["pid"]
+    r = client.post(f"/api/projects/{pid}/folders", json={"path": str(study)}).json()
+    assert [v["video_id"] for v in r["added"]] == ["p01-trial_01-walk", "p01-trial_02-walk", "p02-trial_01-walk", "p02-trial_02-walk"]
+    assert r["added"][3]["fields"] == {"participant": "P02", "trial": "trial_02"} and not r["skipped"] and r["already"] == 0
+    # adding the folder again adds only what is new in it
+    tree(study, videos, ["P03/trial_01/walk.mp4"])
+    again = client.post(f"/api/projects/{pid}/folders", json={"path": str(study)}).json()
+    assert [v["video_id"] for v in again["added"]] == ["p03-trial_01-walk"] and again["already"] == 4
+    client.put(f"/api/projects/{pid}/labels/p02-trial_02-walk", json=[{"behavior_id": 0, "start": 3, "end": 9}])
+    client.put(f"/api/projects/{pid}/labels/p01-trial_01-walk", json=[{"behavior_id": 1, "start": 0, "end": 4}])
+    rows = list(csv.DictReader(io.StringIO(client.get(f"/api/projects/{pid}/labels.csv").content.decode("utf-8-sig"))))
+    assert [(x["participant"], x["session"], x["trial"], x["video"], x["behavior"]) for x in rows] == [
+        ("P01", "", "trial_01", "walk.mp4", "standing"), ("P02", "", "trial_02", "walk.mp4", "walking")]
+    # five videos all called walk.mp4, moved (and the folder renamed): each is found by its place in the folder
+    study.rename(tmp_path / "Gait study 2026")
+    assert all(v["missing"] for v in client.get(f"/api/projects/{pid}").json()["videos"])
+    assert client.post(f"/api/projects/{pid}/media/relink", json={"root": str(tmp_path / "Gait study 2026")}).json() == {"found": 5, "still_missing": 0}
+    now = {v["video_id"]: v["video_path"] for v in client.get(f"/api/projects/{pid}").json()["videos"]}
+    assert now["p02-trial_02-walk"] == str(tmp_path / "Gait study 2026" / "P02" / "trial_02" / "walk.mp4")
+    assert client.get(f"/api/projects/{pid}/labels/p02-trial_02-walk").json()["0"] == [[3, 9]]
+
+
+# ---------------------------------------------------------------- updating
+def test_the_update_says_what_it_knows_and_only_asks_the_internet_when_allowed(tmp_path, monkeypatch):
+    from wml_labeler import update
+
+    root = tmp_path / "projects"
+    app = create_app(Settings(projects_root=root, update_check=False), ProjectStore(root))
+    client = TestClient(app)
+    asked = []
+    monkeypatch.setattr(update, "newest", lambda url, branch, timeout=12: (asked.append(url), "b" * 40)[1])
+    monkeypatch.setattr(update, "_last", {})
+    # a developer's copy: nothing to compare, nothing asked
+    monkeypatch.setattr(update, "installed", lambda: {"commit": None, "url": None, "branch": None, "tool": False})
+    r = client.get("/api/update").json()
+    assert not r["available"] and not r["can_update"] and "developer" in r["why"] and not asked
+    assert client.post("/api/update", json={"confirm": True}).status_code == 400
+    # an installed copy: asked only on a click when checks are off, and a different commit is an update
+    monkeypatch.setattr(update, "installed", lambda: {"commit": "a" * 40, "url": "https://github.com/x/y", "branch": None, "tool": True})
+    monkeypatch.setattr(update, "find_uv", lambda: "/bin/uv")
+    assert client.get("/api/update").json()["checked"] is False and not asked
+    r = client.get("/api/update", params={"fresh": True}).json()
+    assert asked == ["https://github.com/x/y"] and r["available"] and r["can_update"] and r["newest"] == "b" * 40
+    # updating hands over to the script and stops the labeler
+    started, stopped = [], threading.Event()
+    monkeypatch.setattr(update, "start", lambda folder, port: started.append((folder, port)))
+    app.state.stop = stopped.set
+    assert client.post("/api/update", json={"confirm": True}).json() == {"ok": True, "was": "a" * 40}
+    assert started == [(root, 8760)] and stopped.wait(3)
+    assert client.post("/api/update", json={}).status_code == 422   # only a deliberate request does it
+
+
+def test_the_update_script_waits_upgrades_and_starts_the_labeler_again(tmp_path):
+    from wml_labeler import update
+
+    sh = update.script(tmp_path / "my labels", 8770, 4321, "/home/a b/.local/bin/uv", "/opt/t/wml-labeler", windows=False)
+    assert "kill -0 4321" in sh and "'/home/a b/.local/bin/uv' tool upgrade wml-labeler" in sh
+    assert f"/opt/t/wml-labeler '{tmp_path / 'my labels'}' --port 8770 --start-background" in sh
+    assert sh.index("kill -0") < sh.index("tool upgrade") < sh.index("--start-background")
+    ps = update.script(tmp_path, 8770, 4321, r"C:\Users\O'Neil\.local\bin\uv.exe", r"C:\t\wml-labeler.exe", windows=True)
+    assert "Wait-Process -Id 4321" in ps and r"& 'C:\Users\O''Neil\.local\bin\uv.exe' tool upgrade wml-labeler" in ps
+    assert "--port 8770 --start-background" in ps
 
 
 # ---------------------------------------------------------------- the desktop icon

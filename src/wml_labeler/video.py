@@ -19,17 +19,24 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-#: how far into a video ``probe`` checks that jumping lands on the right frame
-PROBE_AT = (1, 17, 40)
+#: how far into a video ``probe`` checks, against reading from the start, that jumping lands on the right frame
+PROBE_AT = (1, 17, 40, 150, 333, 599)
+#: reading back from frame i in a file that cannot be jumped in, the frames before i are kept too
+RUN_BACK = 40
 
 
 class OpenVideo:
-    """One opened video. A decoder is not safe to read from two requests at once: ``frame`` takes a lock."""
+    """One opened video. A decoder is not safe to read from two requests at once: ``frame`` takes a lock.
 
-    def __init__(self, video_path: str) -> None:
+    ``exact`` is what ``probe`` found: True, jumping to a frame gives that frame. False (MPEG program
+    streams, some damaged files), it does not, so a frame is only ever reached by reading on from the
+    one before, starting again at the beginning to go back: slower, and always the right frame."""
+
+    def __init__(self, video_path: str, exact: bool = True) -> None:
         if not Path(video_path).exists():
             raise FileNotFoundError(video_path)
         self.path = str(video_path)
+        self.exact = exact
         self.cap = cv2.VideoCapture(self.path)
         if not self.cap.isOpened():
             raise ValueError("it is not a video this program can read")
@@ -39,21 +46,64 @@ class OpenVideo:
         self.height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         self._next = 0          # the frame the next plain read() returns
         self._lock = threading.Lock()
+        self.one_at_a_time = threading.Lock()   # VideoManager: one run of reads at a time when not exact
+
+    def _go(self, idx: int) -> None:
+        """Make frame ``idx`` the one the next read() returns."""
+        if idx == self._next:
+            return
+        if self.exact:
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            return
+        if self._next < 0 or idx < self._next:      # back: from the beginning again
+            self.cap.release()
+            self.cap = cv2.VideoCapture(self.path)
+            self._next = 0
+        while self._next < idx:
+            if not self.cap.grab():
+                self._next = -1
+                raise IndexError(idx)
+            self._next += 1
+
+    def _read(self, idx: int) -> np.ndarray:
+        self._go(idx)
+        ok, img = self.cap.read()
+        self._next = idx + 1 if ok else -1
+        if not ok or img is None:
+            raise IndexError(idx)
+        return img
 
     def frame(self, idx: int) -> np.ndarray:
         """Frame ``idx`` as BGR. Reading on from the last frame is a plain read; anything else jumps."""
         with self._lock:
-            if idx != self._next:
-                self.cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ok, img = self.cap.read()
-            self._next = idx + 1 if ok else -1
-            if not ok or img is None:
-                raise IndexError(idx)
-            return img
+            return self._read(idx)
+
+    def stamp(self) -> float:
+        """The file's own time, in ms, of the frame just read."""
+        return float(self.cap.get(cv2.CAP_PROP_POS_MSEC))
+
+    def behind(self, idx: int) -> bool:
+        """Would reaching ``idx`` mean starting from the beginning again?"""
+        return not self.exact and (self._next < 0 or idx < self._next)
+
+    def run(self, start: int, end: int, each) -> None:
+        """Frames ``start`` to ``end`` (included), read in one go: ``each(i, picture)`` for every one."""
+        with self._lock:
+            for i in range(start, end + 1):
+                each(i, self._read(i))
 
     def close(self) -> None:
         with self._lock:
             self.cap.release()
+
+
+def frame_size(video_path: str) -> tuple[int, int]:
+    """(width, height) of a video's picture, without reading a frame."""
+    v = OpenVideo(video_path)
+    try:
+        return v.width, v.height
+    finally:
+        v.close()
 
 
 def probe(video_path: str) -> dict:
@@ -70,22 +120,51 @@ def probe(video_path: str) -> dict:
             n = _count(video_path)
         if n <= 0:
             raise ValueError("it has no frames")
-        exact = True
-        seq = cv2.VideoCapture(video_path)
-        try:
-            at, wanted = 0, {i for i in PROBE_AT if i < n}
-            while wanted and at <= max(wanted):
-                ok, img = seq.read()
-                if not ok:
-                    break
-                if at in wanted and not _same(img, v.frame(at)):
-                    exact = False
-                at += 1
-        finally:
-            seq.release()
+        exact = _jumps_exactly(video_path, v, n)
+        if not exact:           # such a file's own count is a guess from its length: count what can be read
+            n = _count(video_path)
         return {"n_frames": n, "fps": v.fps, "width": v.width, "height": v.height, "exact": exact}
     finally:
         v.close()
+
+
+def _jumps_exactly(video_path: str, v: OpenVideo, n: int) -> bool:
+    """Does jumping to a frame give that frame? Two checks, on the picture and on the file's own time of it
+    (the time still tells frames apart when nothing moves in the picture):
+
+    - near the start, a frame jumped to against the same frame read up to from the beginning;
+    - further in, where reading from the beginning would take too long, a frame jumped to against the
+      same frame reached by jumping a little before it and reading on. A jump that lands wrong lands
+      differently from different places."""
+    half = 500.0 / v.fps
+    seq = cv2.VideoCapture(video_path)
+    try:
+        at, wanted = 0, {i for i in PROBE_AT if i < n}
+        while wanted and at <= max(wanted):
+            ok, img = seq.read()
+            if not ok:
+                return False
+            if at in wanted:
+                t = float(seq.get(cv2.CAP_PROP_POS_MSEC))
+                if not _same(img, v.frame(at)) or abs(v.stamp() - t) > half:
+                    return False
+            at += 1
+    finally:
+        seq.release()
+    for k in sorted({n // 4, n // 2, 3 * n // 4, n - 3}):
+        if k <= max(PROBE_AT) or k >= n:
+            continue
+        try:
+            direct = v.frame(k)
+            t = v.stamp()
+            v.frame(k - 9)
+            for i in range(k - 8, k):
+                v.frame(i)
+            if not _same(direct, v.frame(k)) or abs(v.stamp() - t) > half:
+                return False
+        except IndexError:
+            return False
+    return True
 
 
 def _same(a: np.ndarray, b: np.ndarray) -> bool:
@@ -133,7 +212,8 @@ class VideoManager:
         with self._lock:
             ov = self._open.get(key)
             if ov is None:
-                ov = self._open[key] = OpenVideo(self._entry(pid, vid)["video_path"])
+                entry = self._entry(pid, vid)
+                ov = self._open[key] = OpenVideo(entry["video_path"], entry.get("exact", True))
         return ov
 
     def forget(self, pid: str, vid: str) -> None:
@@ -154,10 +234,25 @@ class VideoManager:
                 return hit
         if idx < 0 or idx >= self._entry(pid, vid)["n_frames"]:
             raise IndexError(idx)
-        data = encode_jpeg(self._get(pid, vid).frame(idx), self._quality, max_width)
+        ov = self._get(pid, vid)
+        if ov.exact:
+            got = {idx: encode_jpeg(ov.frame(idx), self._quality, max_width)}
+        else:
+            # A file that cannot be jumped in is read from its beginning to go back. The page asks for
+            # the frames before the one on screen too, one request each: so one such read keeps the
+            # frames leading up to it, and the requests behind it find them here.
+            with ov.one_at_a_time:
+                with self._lock:
+                    hit = self._frames.get(key)
+                if hit is not None:
+                    return hit
+                got = {}
+                start = max(0, idx - RUN_BACK) if ov.behind(idx) else idx
+                ov.run(start, idx, lambda i, img: got.__setitem__(i, encode_jpeg(img, self._quality, max_width)))
         with self._lock:
-            self._frames[key] = data
-            self._frames.move_to_end(key)
+            for i, data in got.items():
+                self._frames[(pid, vid, i, max_width)] = data
+                self._frames.move_to_end((pid, vid, i, max_width))
             while len(self._frames) > self._cap:
                 self._frames.popitem(last=False)
-        return data
+        return got[idx]

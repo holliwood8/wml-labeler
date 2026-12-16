@@ -68,7 +68,7 @@ def start_server(projects_root: Path, port: int = PORT) -> tuple[subprocess.Pope
     projects_root.mkdir(parents=True, exist_ok=True)
     log = projects_root / "labeler.log"
     handle = log.open("ab")
-    handle.write(f"\n---- started by the desktop icon, {time.strftime('%Y-%m-%d %H:%M:%S')} ----\n".encode())
+    handle.write(f"\n---- started in the background, {time.strftime('%Y-%m-%d %H:%M:%S')} ----\n".encode())
     handle.flush()
     cmd = [sys.executable, "-m", "wml_labeler.cli", str(projects_root), "--port", str(port), "--no-browser"]
     kw: dict = {"stdout": handle, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL}

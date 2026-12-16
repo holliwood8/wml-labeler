@@ -7,7 +7,8 @@ laras-labeler's server without its machine learning. What is left is what hand l
     /api/projects/{pid}/behaviors ...         add, edit, remove
     /api/projects/{pid}/labels/{vid}          the bouts of a video: read, write, clear a range
     /api/projects/{pid}/frame/{vid}/{i}.jpg   frame i of the original file
-    /api/projects/{pid}/labels.csv            every bout of the project, one row each
+    /api/projects/{pid}/labels.csv, .xlsx     every bout of the project, one row each
+    /api/update                               is there a newer version; get it
     /api/browse                               this computer's folders and videos, for "Add videos"
 
 Labels are laras-labeler's: one row per (frame, track, behaviour) in labels/<video>.parquet, value 1
@@ -16,21 +17,26 @@ Labels are laras-labeler's: one row per (frame, track, behaviour) in labels/<vid
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import io
 import os
 import string
+import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import Body, FastAPI, HTTPException, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from . import __version__
+from . import __version__, folders, update
 from .config import Settings
 from .labels import LabelStore
-from .project import VIDEO_EXTS, ProjectStore
+from .project import VIDEO_EXTS, ProjectStore, tmp_beside
 from .video import VideoManager
 
 _IMMUTABLE = {"Cache-Control": "private, max-age=86400, immutable"}
@@ -39,6 +45,11 @@ TRACK = 0        # one lane of labels per behaviour: laras-labeler's track 0
 HAPPENING = 1    # laras-labeler's value for "the behaviour is happening"
 #: keys the page uses itself, which a behaviour cannot take
 RESERVED_KEYS = set(" lL[]")
+#: the export's columns: laras-labeler's, then the folder the video is in (two videos can share a file name),
+#: and what the video is, when it was added as part of a folder: participant, session, trial, view, group
+COLUMNS = [*LabelStore.EXPORT_COLS, "video_folder", *folders.FIELDS]
+#: the copy of the labels the labeler keeps up to date in each project's folder
+SAVED_COPY = "labels.csv"
 
 
 class NewProject(BaseModel):
@@ -86,6 +97,19 @@ class Span(BaseModel):
     end: int = Field(ge=0)   # half-open: the frame after the last
 
 
+class Folder(BaseModel):
+    """A folder to look into, with the person's corrections of what its levels are (None: propose)."""
+    path: str = Field(min_length=1)
+    root_role: str | None = ""
+    roles: list[str] | None = None
+    from_names: bool = True
+
+
+class Confirm(BaseModel):
+    """A request that changes this computer says so in JSON, which another web site's page cannot send here."""
+    confirm: bool
+
+
 class Lane(BaseModel):
     """One behaviour's bouts on a video, whole: what Undo puts back."""
     behavior_id: int
@@ -130,12 +154,53 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
     def _video_out(pid: str, v: dict) -> dict:
         return {**{k: v[k] for k in ("video_id", "video_path", "n_frames", "fps", "width", "height")},
                 "name": Path(v["video_path"]).name, "missing": not Path(v["video_path"]).exists(), "exact": v.get("exact", True),
+                "fields": v.get("fields") or {}, "rel": v.get("rel"),
                 "bouts": _counts(pid, v["video_id"])}
 
     # ---- projects ----
     @app.get("/api/info")
     def info():
-        return {"version": __version__, "projects_root": str(store.root), "home": str(Path.home())}
+        return {"version": __version__, "commit": update.installed()["commit"], "projects_root": str(store.root),
+                "home": str(Path.home()), "saved_copy": SAVED_COPY}
+
+    @app.post("/api/open-folder")
+    def open_folder(body: Confirm, pid: str = ""):
+        """Show the labels folder (or one project's) in the system's file window."""
+        folder = _proj(pid).path if pid else store.root
+        if not body.confirm:
+            raise HTTPException(400, "not confirmed")
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(folder))
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(folder)],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fmt: skip
+        except OSError as e:
+            raise HTTPException(500, f"the folder could not be opened ({e}); it is {folder}") from None
+        return {"ok": True, "folder": str(folder)}
+
+    # ---- updating ----
+    @app.get("/api/update")
+    def update_status(fresh: bool = False):
+        """This version and whether there is a newer one. ``fresh`` asks the repository now."""
+        return {**update.status(fresh=fresh, ask=settings.update_check), "version": __version__,
+                "log": update.log_tail(store.root)}
+
+    @app.post("/api/update")
+    def update_now(body: Confirm):
+        """Get the newer version: a script upgrades the labeler once it has stopped, and starts it again."""
+        stop = getattr(app.state, "stop", None)
+        if not body.confirm or stop is None:
+            raise HTTPException(400, "the labeler cannot be updated from here")
+        st = update.status(ask=False)
+        if not st["can_update"]:
+            raise HTTPException(400, st["why"] or "the labeler cannot update itself here")
+        try:
+            update.start(store.root, settings.port)
+        except (OSError, RuntimeError) as e:
+            raise HTTPException(500, f"the update could not start: {e}") from None
+        threading.Timer(0.5, stop).start()     # after this answer has left
+        return {"ok": True, "was": st["commit"]}
 
     @app.get("/api/projects")
     def list_projects():
@@ -171,6 +236,7 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
         r = p.relink_media(root)
         for item in r["relinked"]:
             vm.forget(pid, item["video_id"])
+        _keep_copy(pid)
         return {"found": len(r["relinked"]), "still_missing": r["n_missing"]}
 
     # ---- videos ----
@@ -187,12 +253,47 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
                 skipped.append({"path": path, "why": str(e)})
         return {"added": added, "skipped": skipped}
 
+    def _scan(body: Folder) -> dict:
+        root = Path(body.path).expanduser()
+        if not root.is_dir():
+            raise HTTPException(400, f"not a folder on this computer: {root}")
+        try:
+            return folders.scan(root, body.root_role, body.roles, body.from_names)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+
+    @app.post("/api/scan")
+    def scan_folder(body: Folder):
+        """What a folder holds and what it seems to be (one trial, one participant, a whole study), before
+        anything is added. Asked again with corrections, it answers with them applied."""
+        return _scan(body)
+
+    @app.post("/api/projects/{pid}/folders")
+    def add_folder(pid: str, body: Folder):
+        """Add every video of a folder, each with what it is. A video already in the project is left as
+        it is, so adding the same folder again later only adds what is new in it."""
+        p = _proj(pid)
+        found = _scan(body)
+        have = {v["video_path"] for v in p.videos}
+        added, skipped, already = [], [], 0
+        for v in found["videos"]:
+            if v["path"] in have:
+                already += 1
+                continue
+            try:
+                entry = p.add_video(v["path"], v["video_id"], {"fields": v["fields"], "rel": v["rel"], "source_root": found["root"]})
+                added.append(_video_out(pid, entry))
+            except ValueError as e:
+                skipped.append({"path": v["path"], "why": str(e)})
+        return {"added": added, "skipped": skipped, "already": already}
+
     @app.delete("/api/projects/{pid}/videos/{vid}")
     def remove_video(pid: str, vid: str):
         p, _ = _video(pid, vid)
         p.remove_video(vid)
         vm.forget(pid, vid)
         labels.forget(pid, vid)
+        _keep_copy(pid)
         return {"ok": True}
 
     @app.get("/api/projects/{pid}/frame/{vid}/{idx}.jpg")
@@ -233,6 +334,7 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
         if body.color:
             b["color"] = body.color
         p.save()
+        _keep_copy(pid)
         return b
 
     @app.delete("/api/projects/{pid}/behaviors/{bid}")
@@ -245,6 +347,7 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
             raise HTTPException(409, f"{n} label{'s' if n != 1 else ''} use this behaviour")
         labels.delete_behavior(pid, bid)
         p.delete_behavior(bid)
+        _keep_copy(pid)
         return {"ok": True, "labels_removed": n}
 
     # ---- labels ----
@@ -274,6 +377,7 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
             _check_span(p, v, s.behavior_id, s.start, s.end)
         labels.put_spans(pid, vid, [{"behavior_id": s.behavior_id, "track": TRACK, "start": s.start, "end": s.end,
                                      "value": HAPPENING} for s in spans])
+        _keep_copy(pid)
         return _bouts(pid, vid)
 
     @app.delete("/api/projects/{pid}/labels/{vid}")
@@ -282,6 +386,7 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
         p, _v = _video(pid, vid)
         _behavior(p, behavior)
         labels.delete_range(pid, vid, behavior, TRACK, start, end)
+        _keep_copy(pid)
         return _bouts(pid, vid)
 
     @app.put("/api/projects/{pid}/labels/{vid}/lane")
@@ -290,24 +395,67 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
         p, v = _video(pid, vid)
         for s, e in lane.bouts:
             _check_span(p, v, lane.behavior_id, s, e)
-        labels.delete_range(pid, vid, lane.behavior_id, TRACK, 0, v["n_frames"])
-        labels.put_spans(pid, vid, [{"behavior_id": lane.behavior_id, "track": TRACK, "start": s, "end": e,
-                                     "value": HAPPENING} for s, e in lane.bouts])
+        labels.replace_lane(pid, vid, lane.behavior_id, TRACK, v["n_frames"],
+                            [{"behavior_id": lane.behavior_id, "track": TRACK, "start": s, "end": e, "value": HAPPENING}
+                             for s, e in lane.bouts])  # fmt: skip
+        _keep_copy(pid)
         return _bouts(pid, vid)
+
+    def _rows(pid: str) -> list[dict]:
+        """Every label of the project, one row per bout: laras-labeler's export columns, so its tools
+        read the file, and the folder each video is in."""
+        videos = {v["video_id"]: v for v in _proj(pid).videos}
+        folder = {vid: str(Path(v["video_path"]).parent) for vid, v in videos.items()}
+        return [{**r, "video_folder": folder.get(r["video_id"], ""), **(videos.get(r["video_id"], {}).get("fields") or {})}
+                for r in labels.export_bouts(pid, positives_only=True) if r["track"] == TRACK + 1]
+
+    def _csv(pid: str) -> bytes:
+        """The rows as CSV. It starts with the mark Excel needs to read accents (é, ñ, ü) correctly."""
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, fieldnames=COLUMNS, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(_rows(pid))
+        return buf.getvalue().encode("utf-8-sig")
+
+    def _keep_copy(pid: str) -> None:
+        """After every change, write the project's labels to ``labels.csv`` in its folder: a copy anyone
+        can read, there without having to remember to export. Never lets a change fail: a copy that
+        cannot be written now (it is open in Excel, which locks it) is written at the next change."""
+        with contextlib.suppress(Exception), labels.lock:
+            path = _proj(pid).path / SAVED_COPY
+            tmp = tmp_beside(path)
+            tmp.write_bytes(_csv(pid))
+            try:
+                os.replace(tmp, path)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+
+    def _attachment(pid: str, ext: str) -> dict:
+        """The download's name: the project's and the day's, so yesterday's export is told from today's.
+        A plain-letters name for every browser, and the real one (any alphabet) for those that read it."""
+        name = f"{_proj(pid).name or pid}-labels-{time.strftime('%Y-%m-%d')}.{ext}"
+        name = "".join(c if c.isalnum() or c in "-_." else "_" for c in name)
+        plain = "".join(c if c.isascii() else "_" for c in name)
+        return {"Content-Disposition": f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name)}", "Cache-Control": "no-cache"}
 
     @app.get("/api/projects/{pid}/labels.csv")
     def labels_csv(pid: str):
-        """Every label of the project, one row per bout: the video, the behaviour, where it starts and ends
-        (frames, half-open, and seconds). laras-labeler's export columns, so its tools read the file."""
-        proj = _proj(pid)
-        rows = [r for r in labels.export_bouts(pid, positives_only=True) if r["track"] == TRACK + 1]
-        buf = io.StringIO()
-        w = csv.DictWriter(buf, fieldnames=LabelStore.EXPORT_COLS, extrasaction="ignore")
-        w.writeheader()
-        w.writerows(rows)
-        fname = "".join(c if c.isalnum() or c in "-_." else "_" for c in f"{proj.name or pid}-labels.csv")
-        return Response(content=buf.getvalue(), media_type="text/csv",
-                        headers={"Content-Disposition": f'attachment; filename="{fname}"', "Cache-Control": "no-cache"})
+        return Response(content=_csv(pid), media_type="text/csv; charset=utf-8", headers=_attachment(pid, "csv"))
+
+    @app.get("/api/projects/{pid}/labels.xlsx")
+    def labels_xlsx(pid: str):
+        """The same rows as an Excel workbook: numbers stay numbers whatever the computer's language."""
+        from openpyxl import Workbook
+
+        wb = Workbook(write_only=True)
+        ws = wb.create_sheet("labels")
+        ws.append(COLUMNS)
+        for r in _rows(pid):
+            ws.append([r.get(c, "") for c in COLUMNS])
+        buf = io.BytesIO()
+        wb.save(buf)
+        return Response(content=buf.getvalue(), headers=_attachment(pid, "xlsx"),
+                        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
     # ---- this computer's folders, for the "Add videos" window ----
     def _places() -> list[dict]:

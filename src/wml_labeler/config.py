@@ -13,3 +13,4 @@ class Settings:
     port: int = 8760
     frame_cache_size: int = 600
     jpeg_quality: int = 85
+    update_check: bool = True   # may the labeler ask the repository whether a newer version exists

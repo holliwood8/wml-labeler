@@ -20,7 +20,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .video import probe
+from .video import frame_size, probe
 
 SCHEMA_VERSION = 1
 
@@ -81,19 +81,29 @@ def _now() -> str:
 _SAVE_LOCK = threading.Lock()
 
 
+def tmp_beside(path: Path) -> Path:
+    """A scratch file next to ``path`` (same drive, so renaming it over ``path`` is one step)."""
+    return path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+
+
+def replace_atomic(tmp: Path, path: Path, attempts: int = 10) -> None:
+    """Put ``tmp`` in the place of ``path`` in one step: a reader sees the old file or the new, never half."""
+    for attempt in range(attempts):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:   # Windows: a reader holds the target open for a moment
+            if attempt == attempts - 1:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.05)
+
+
 def write_json_atomic(path: Path, obj) -> None:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp = tmp_beside(path)
     with _SAVE_LOCK:
         tmp.write_text(json.dumps(obj, indent=2))
-        for attempt in range(10):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError:   # Windows: a reader holds the target open for a moment
-                if attempt == 9:
-                    tmp.unlink(missing_ok=True)
-                    raise
-                time.sleep(0.05)
+        replace_atomic(tmp, path)
 
 
 class Project:
@@ -127,13 +137,15 @@ class Project:
         write_json_atomic(self.path / "project.json", self.manifest)
 
     # --- videos ---
-    def add_video(self, video_path: str | Path) -> dict:
+    def add_video(self, video_path: str | Path, video_id: str | None = None, extra: dict | None = None) -> dict:
+        """Add one video. ``video_id`` and ``extra`` come with a video added as part of a folder: an id
+        made from where it is in the folder, and what it is (``fields``, ``rel``, ``source_root``)."""
         video_path = str(Path(video_path))
         if any(v["video_path"] == video_path for v in self.videos):
             raise ValueError("video already added")
         if not Path(video_path).is_file():
             raise ValueError(f"no such file: {video_path}")
-        stem = slugify(Path(video_path).stem)
+        stem = video_id or slugify(Path(video_path).stem)
         existing = {v["video_id"] for v in self.videos}
         vid, i = stem, 2
         while vid in existing:
@@ -151,7 +163,8 @@ class Project:
             "width": info["width"],
             "height": info["height"],
             "has_poses": False,
-            "exact": info["exact"],  # False: jumping in this file can land a frame off (the page says so)
+            "exact": info["exact"],  # False: the file cannot be jumped in, and is read from its beginning
+            **(extra or {}),
         }
         self.videos.append(entry)
         self.save()
@@ -187,10 +200,9 @@ class Project:
         return {"total": len(self.videos), "missing": missing,
                 "n_missing": len(missing), "media_roots": list(self.media_roots)}
 
-    def _index_media(self, root: Path) -> dict[str, Path]:
-        """basename -> path for every media-ish file under `root`. Shallow files win over deep ones,
-        so a top-level `media/` beats a stray copy in some archive subfolder."""
-        found: dict[str, Path] = {}
+    def _index_media(self, root: Path) -> dict[str, list[Path]]:
+        """basename -> every media-ish file of that name under `root`, shallow ones first."""
+        found: dict[str, list[Path]] = {}
         n = 0
         stack = [(root, 0)]
         while stack:
@@ -211,15 +223,52 @@ class Project:
                     continue
                 if e.suffix.lower() in self._MEDIA_EXTS:
                     n += 1
-                    found.setdefault(e.name.lower(), e)   # case-insensitive: SMB/exFAT shares are
+                    found.setdefault(e.name.lower(), []).append(e)   # case-insensitive: SMB/exFAT shares are
         return found
+
+    @staticmethod
+    def _folders(path: str) -> list[str]:
+        """The folder names of a path from this or any other system, nearest first."""
+        return [x.lower() for x in re.split(r"[\\/]+", path) if x][-2::-1]
+
+    def _pick(self, video: dict, candidates: list[Path], taken: set[str], shared_name: bool) -> Path | None:
+        """The file a missing video now is, among the files of its name, or None when that cannot be told.
+
+        Two videos can have the same file name (``patient01/walk.mp4``, ``patient02/walk.mp4``), so the
+        name alone is not enough: the folders above the file are compared with those it had, nearest
+        first. A file another video already points at is never given to a second one, a tie is left
+        alone, and the picture must be the size the video had."""
+        was = self._folders(video["video_path"])
+
+        def alike(c: Path) -> int:
+            n = 0
+            for a, b in zip(was, self._folders(str(c)), strict=False):
+                if a != b:
+                    break
+                n += 1
+            return n
+
+        scored = sorted(((alike(c), c) for c in candidates if str(c) not in taken), key=lambda x: -x[0])
+        if not scored or (len(scored) > 1 and scored[0][0] == scored[1][0]):
+            return None
+        score, best = scored[0]
+        if shared_name and score == 0:      # nothing but the name says which of the videos this file is
+            return None
+        try:
+            size = frame_size(str(best))
+        except Exception:  # noqa: BLE001 -- not readable: not the video
+            return None
+        if video.get("width") and size != (video["width"], video["height"]):
+            return None
+        return best
 
     def relink_media(self, root: str | Path | None = None) -> dict:
         """Re-point clips whose files are missing at copies found under `root` (and under any root
         already remembered, plus this project's own media/ dir).
 
-        Matching is by exact filename — the same clip, wherever it now lives. A path that still
-        resolves is left alone, so this is safe to call on every project open and safe to re-run.
+        Matching is by file name, then by the folders the file is in (see ``_pick``): a video is only
+        re-pointed when one file is clearly it. A path that still resolves is left alone, so this is
+        safe to call on every project open and safe to re-run.
         """
         roots: list[Path] = []
         if root:
@@ -241,25 +290,40 @@ class Project:
                 self.save()
             return {**before, "relinked": [], "still_missing": [], "searched": [str(r) for r in ordered]}
 
-        index: dict[str, Path] = {}
+        index: dict[str, list[Path]] = {}
         for r in ordered:
-            for name, p in self._index_media(r).items():
-                index.setdefault(name, p)
+            for name, found in self._index_media(r).items():
+                index.setdefault(name, [])
+                index[name] += [f for f in found if f not in index[name]]
 
+        base = lambda path: re.split(r"[\\/]+", path)[-1].lower()
+        gone = [v for v in self.videos if v.get("video_path") and not Path(v["video_path"]).exists()]
+        claims: dict[str, int] = {}
+        for v in gone:
+            claims[base(v["video_path"])] = claims.get(base(v["video_path"]), 0) + 1
+        taken = {v["video_path"] for v in self.videos if v not in gone}
         relinked, hit_root = [], False
-        for v in self.videos:
-            fixed = {}
-            for k in self.MEDIA_KEYS:
-                old = v.get(k)
-                if not old or Path(old).exists():
-                    continue
-                hit = index.get(Path(old).name.lower())
-                if hit is not None:
-                    v[k] = str(hit)
-                    fixed[k] = str(hit)
-            if fixed:
+        # A video added as part of a folder knows where it was inside it: if the folder shown now (or a
+        # folder inside it of the old one's name) has a file at that same place, that is the video.
+        for v in list(gone) if root else []:
+            was = Path(v.get("source_root") or "x").name
+            for top in (Path(root).expanduser(), Path(root).expanduser() / was):
+                hit = top / v["rel"] if v.get("rel") else None
+                if hit is not None and hit.is_file() and str(hit) not in taken:
+                    v["video_path"], v["source_root"] = str(hit), str(top)
+                    taken.add(str(hit))
+                    gone.remove(v)
+                    hit_root = True
+                    relinked.append({"video_id": v["video_id"], "video_path": str(hit)})
+                    break
+        for v in gone:
+            name = base(v["video_path"])
+            hit = self._pick(v, index.get(name, []), taken, claims[name] > 1)
+            if hit is not None:
+                v["video_path"] = str(hit)
+                taken.add(str(hit))
                 hit_root = True
-                relinked.append({"video_id": v["video_id"], **fixed})
+                relinked.append({"video_id": v["video_id"], "video_path": str(hit)})
 
         if root and hit_root:
             self._remember_root(root)
@@ -278,8 +342,7 @@ class Project:
         del roots[8:]
 
     def remove_video(self, video_id: str) -> bool:
-        """Drop a video from the project, with its labels. A video uploaded into this project's own
-        media/ folder is deleted with it; one that lives anywhere else is never touched."""
+        """Drop a video from the project, with its labels. The video file is never touched, wherever it is."""
         v = self.video(video_id)
         if v is None:
             return False
@@ -288,10 +351,6 @@ class Project:
         lab = self.path / "labels" / f"{video_id}.parquet"
         if lab.is_file():
             lab.unlink()
-        pp = Path(v["video_path"])
-        inside = self.path in pp.parents
-        if inside and pp.is_file() and not any(x["video_path"] == v["video_path"] for x in self.videos):
-            pp.unlink()
         return True
 
     # --- behaviors (stable id; labels keyed by id survive rename/recolor) ---

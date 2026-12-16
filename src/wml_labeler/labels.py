@@ -11,10 +11,13 @@ without an `obj` column, to "" (no object).
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from .project import replace_atomic, tmp_beside
 
 _COLS = {"frame": "int32", "track": "int16", "behavior_id": "int16", "value": "int8",
          "source": "object", "target": "int16", "obj": "object"}
@@ -102,12 +105,21 @@ class LabelStore:
     def __init__(self, store) -> None:  # store: ProjectStore
         self.store = store
         self._cache: dict[tuple[str, str], pd.DataFrame] = {}
+        # Requests run on several threads. A change is read-the-table, alter, save: two at once on one
+        # video would each save a table without the other's change. Every change takes this lock.
+        self.lock = threading.RLock()
+        self._runs: dict[tuple[str, str], tuple[pd.DataFrame, list]] = {}   # a video's bouts, until its table changes
 
     def _path(self, pid: str, vid: str) -> Path:
         return self.store.get(pid).path / "labels" / f"{vid}.parquet"
 
     def _df(self, pid: str, vid: str) -> pd.DataFrame:
         key = (pid, vid)
+        with self.lock:
+            return self._load(key)
+
+    def _load(self, key: tuple[str, str]) -> pd.DataFrame:
+        pid, vid = key
         if key not in self._cache:
             p = self._path(pid, vid)
             df = pd.read_parquet(p) if p.exists() else _empty()
@@ -128,12 +140,18 @@ class LabelStore:
 
     def forget(self, pid: str, vid: str) -> None:
         """Evict the cached label DataFrame for a removed video."""
-        self._cache.pop((pid, vid), None)
+        with self.lock:
+            self._cache.pop((pid, vid), None)
+            self._runs.pop((pid, vid), None)
 
     def _save(self, pid: str, vid: str) -> None:
+        """Write the table to a file beside the real one, then swap it in: stopping half-way (a crash,
+        the power) leaves the labels as they were, never a file cut short."""
         p = self._path(pid, vid)
         p.parent.mkdir(parents=True, exist_ok=True)
-        self._cache[(pid, vid)].to_parquet(p, index=False)
+        tmp = tmp_beside(p)
+        self._cache[(pid, vid)].to_parquet(tmp, index=False)
+        replace_atomic(tmp, p)
 
     def get_runs(self, pid: str, vid: str, track: int, behavior_id: int | None = None) -> dict[int, list]:
         """RLE runs for one track: {behavior_id: [[start, end, value], ...]}."""
@@ -177,6 +195,26 @@ class LabelStore:
                    "value", "value_label", "source", "start_frame", "end_frame", "n_frames",
                    "start_sec", "end_sec", "duration_sec"]
 
+    def _bouts_of(self, pid: str, vid: str) -> list[tuple]:
+        """A video's bouts as (track, behaviour, start, end, value, source, target, object), in order.
+        Kept until the video's table changes, so writing the whole project out after each change only
+        works through the one video that changed."""
+        with self.lock:
+            df = self._df(pid, vid)
+            memo = self._runs.get((pid, vid))
+            if memo is not None and memo[0] is df:
+                return memo[1]
+            out: list[tuple] = []
+            for tr in sorted(int(t) for t in df["track"].unique()):
+                sub = df[df["track"] == tr]
+                for b in sorted(int(x) for x in sub["behavior_id"].unique()):
+                    s2 = sub[sub["behavior_id"] == b]
+                    out += [(tr, b, *run) for run in _rle_src(
+                        s2["frame"].to_numpy(), s2["value"].to_numpy(),
+                        s2["source"].to_numpy(), s2["target"].to_numpy(), s2["obj"].to_numpy())]
+            self._runs[(pid, vid)] = (df, out)
+            return out
+
     def export_bouts(self, pid: str, positives_only: bool = True) -> list[dict]:
         """Every labeled bout across the project, flattened for CSV export: one row per contiguous
         (video, track, behavior, value, source, target, object) run. Reads the CURRENT parquets, so the
@@ -189,30 +227,27 @@ class LabelStore:
             vid = v["video_id"]
             vname = Path(str(v.get("video_path") or "")).name or vid
             fps = float(v.get("fps") or 0) or None
-            df = self._df(pid, vid)
-            for tr in sorted(int(t) for t in df["track"].unique()):
-                sub = df[df["track"] == tr]
-                for b in sorted(int(x) for x in sub["behavior_id"].unique()):
-                    s2 = sub[sub["behavior_id"] == b]
-                    for st, en, val, src, tgt, ob in _rle_src(
-                            s2["frame"].to_numpy(), s2["value"].to_numpy(),
-                            s2["source"].to_numpy(), s2["target"].to_numpy(), s2["obj"].to_numpy()):
-                        if positives_only and val != 1:
-                            continue
-                        row = {"video_id": vid, "video": vname, "behavior": bnames.get(b, str(b)),
-                               "behavior_id": b, "track": tr + 1,                 # 1-based to match the GUI
-                               "target": (tgt + 1) if tgt >= 0 else "",           # recipient (directed); blank = self/undirected
-                               "object": ob,                                      # object-directed bout's object(s), "+"-joined; blank = none
-                               "value": val, "value_label": _VAL.get(val, str(val)), "source": src,
-                               "start_frame": st, "end_frame": en, "n_frames": en - st}
-                        if fps:
-                            row["start_sec"] = round(st / fps, 3)
-                            row["end_sec"] = round(en / fps, 3)
-                            row["duration_sec"] = round((en - st) / fps, 3)
-                        rows.append(row)
+            for tr, b, st, en, val, src, tgt, ob in self._bouts_of(pid, vid):
+                if positives_only and val != 1:
+                    continue
+                row = {"video_id": vid, "video": vname, "behavior": bnames.get(b, str(b)),
+                       "behavior_id": b, "track": tr + 1,                 # 1-based to match the GUI
+                       "target": (tgt + 1) if tgt >= 0 else "",           # recipient (directed); blank = self/undirected
+                       "object": ob,                                      # object-directed bout's object(s), "+"-joined; blank = none
+                       "value": val, "value_label": _VAL.get(val, str(val)), "source": src,
+                       "start_frame": st, "end_frame": en, "n_frames": en - st}
+                if fps:
+                    row["start_sec"] = round(st / fps, 3)
+                    row["end_sec"] = round(en / fps, 3)
+                    row["duration_sec"] = round((en - st) / fps, 3)
+                rows.append(row)
         return rows
 
     def put_spans(self, pid: str, vid: str, spans: list[dict], source: str = "manual") -> None:
+        with self.lock:
+            self._put_spans(pid, vid, spans, source)
+
+    def _put_spans(self, pid: str, vid: str, spans: list[dict], source: str = "manual") -> None:
         """Each span may carry its own `source` (e.g. 'candidate' for accepted suggestions);
         falls back to the call-level `source` (default 'manual')."""
         df = self._df(pid, vid)
@@ -242,6 +277,17 @@ class LabelStore:
             df = pd.concat([df[keep], add], ignore_index=True)
         self._cache[(pid, vid)] = df
         self._save(pid, vid)
+
+    def replace_lane(self, pid: str, vid: str, behavior_id: int, track: int, n_frames: int, spans: list[dict]) -> None:
+        """Make ``spans`` ALL of one behaviour's labels on a video, as one change and one save."""
+        with self.lock:
+            df = self._df(pid, vid)
+            keep = ~((df["behavior_id"] == int(behavior_id)) & (df["track"] == int(track)) & (df["frame"] < int(n_frames)))
+            self._cache[(pid, vid)] = df[keep].reset_index(drop=True)
+            if spans:
+                self._put_spans(pid, vid, spans)
+            else:
+                self._save(pid, vid)
 
     def source_stats(self, pid: str) -> dict:
         """Provenance breakdown of the current labels: per behavior -> clip -> track -> source, how
@@ -320,6 +366,10 @@ class LabelStore:
                 "train_clips": sum(1 for v in proj.videos if v.get("role") != "test")}
 
     def delete_range(self, pid: str, vid: str, behavior_id: int, track: int, start: int, end: int) -> None:
+        with self.lock:
+            self._delete_range(pid, vid, behavior_id, track, start, end)
+
+    def _delete_range(self, pid: str, vid: str, behavior_id: int, track: int, start: int, end: int) -> None:
         df = self._df(pid, vid)
         b, t, s, e = int(behavior_id), int(track), int(start), int(end)
         keep = ~((df["behavior_id"] == b) & (df["track"] == t) & (df["frame"] >= s) & (df["frame"] < e))
@@ -327,6 +377,10 @@ class LabelStore:
         self._save(pid, vid)
 
     def delete_behavior(self, pid: str, behavior_id: int) -> None:
+        with self.lock:
+            self._delete_behavior(pid, behavior_id)
+
+    def _delete_behavior(self, pid: str, behavior_id: int) -> None:
         """Cascade-delete a behavior's labels across all videos/tracks of the project."""
         proj = self.store.get(pid)
         b = int(behavior_id)
@@ -338,6 +392,10 @@ class LabelStore:
                 self._save(pid, vid)
 
     def copy_labels(self, pid: str, src_bid: int, dst_bid: int, initial_only: bool = True) -> dict:
+        with self.lock:
+            return self._copy_labels(pid, src_bid, dst_bid, initial_only)
+
+    def _copy_labels(self, pid: str, src_bid: int, dst_bid: int, initial_only: bool = True) -> dict:
         """Copy labeled frames from one behavior to another across all videos/tracks, preserving frame,
         track, value AND source. OVERWRITES the destination's existing labels.
 

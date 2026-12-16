@@ -178,6 +178,7 @@ class Project:
             "height": info["height"],
             "has_poses": False,
             "exact": info["exact"],  # False: the file cannot be jumped in, and is read from its beginning
+            "size_bytes": Path(video_path).stat().st_size,   # with the four above: which file the labels were made on
             **(extra or {}),
         }
         self.videos.append(entry)

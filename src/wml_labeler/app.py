@@ -47,9 +47,18 @@ HAPPENING = 1    # laras-labeler's value for "the behaviour is happening"
 RESERVED_KEYS = set(" lL[]")
 #: the export's columns: laras-labeler's, then the folder the video is in (two videos can share a file name),
 #: and what the video is, when it was added as part of a folder: participant, session, trial, view, group
-COLUMNS = [*LabelStore.EXPORT_COLS, "behavior_code", "video_folder", *folders.FIELDS]
-#: the copy of the labels the labeler keeps up to date in each project's folder
+#: which file the labels were made on: its frames, frame rate, picture and size. Whoever reads the labels
+#: later can check theirs is the same file, so that a frame number means the same picture.
+FINGERPRINT = ["video_frames", "video_fps", "video_width", "video_height", "video_bytes"]
+COLUMNS = [*LabelStore.EXPORT_COLS, "behavior_code", "video_folder", *folders.FIELDS, *FINGERPRINT]
+#: one row per video of the project, also one with no label: finished "yes" with 0 labels means it was
+#: watched and nothing was there
+VIDEO_COLUMNS = ["video_id", "video", "video_folder", *folders.FIELDS, *FINGERPRINT, "labels", "finished"]
+#: the copies of the labels the labeler keeps up to date in each project's folder
 SAVED_COPY = "labels.csv"
+SAVED_VIDEOS = "videos.csv"
+#: the folder "Save a copy beside the videos" makes in the videos' own folder
+BESIDE = "wml-labels"
 
 
 class NewProject(BaseModel):
@@ -105,6 +114,10 @@ class Folder(BaseModel):
     from_names: bool = True
 
 
+class Finished(BaseModel):
+    finished: bool
+
+
 class Confirm(BaseModel):
     """A request that changes this computer says so in JSON, which another web site's page cannot send here."""
     confirm: bool
@@ -154,7 +167,7 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
     def _video_out(pid: str, v: dict) -> dict:
         return {**{k: v[k] for k in ("video_id", "video_path", "n_frames", "fps", "width", "height")},
                 "name": Path(v["video_path"]).name, "missing": not Path(v["video_path"]).exists(), "exact": v.get("exact", True),
-                "fields": v.get("fields") or {}, "rel": v.get("rel"),
+                "fields": v.get("fields") or {}, "rel": v.get("rel"), "finished": bool(v.get("finished")),
                 "bouts": _counts(pid, v["video_id"])}
 
     # ---- projects ----
@@ -287,6 +300,15 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
                 skipped.append({"path": v["path"], "why": str(e)})
         return {"added": added, "skipped": skipped, "already": already}
 
+    @app.put("/api/projects/{pid}/videos/{vid}/finished")
+    def set_finished(pid: str, vid: str, body: Finished):
+        """Mark a video as labelled to the end (or not yet). With no label, that says nothing was there."""
+        p, v = _video(pid, vid)
+        v["finished"] = body.finished
+        p.save()
+        _keep_copy(pid)
+        return _video_out(pid, v)
+
     @app.delete("/api/projects/{pid}/videos/{vid}")
     def remove_video(pid: str, vid: str):
         p, _ = _video(pid, vid)
@@ -406,31 +428,90 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
         read the file, and the folder each video is in."""
         videos = {v["video_id"]: v for v in _proj(pid).videos}
         code = {int(b["id"]): b.get("code", "") for b in _proj(pid).behaviors}
-        folder = {vid: str(Path(v["video_path"]).parent) for vid, v in videos.items()}
-        return [{**r, "behavior_code": code.get(int(r["behavior_id"]), ""), "video_folder": folder.get(r["video_id"], ""),
-                 **(videos.get(r["video_id"], {}).get("fields") or {})}
+        about = {vid: _about(v) for vid, v in videos.items()}
+        return [{**r, "behavior_code": code.get(int(r["behavior_id"]), ""), **about.get(r["video_id"], {})}
                 for r in labels.export_bouts(pid, positives_only=True) if r["track"] == TRACK + 1]
 
-    def _csv(pid: str) -> bytes:
-        """The rows as CSV. It starts with the mark Excel needs to read accents (é, ñ, ü) correctly."""
+    def _about(v: dict) -> dict:
+        """Where a video is, what it is, and which file it is."""
+        path = Path(v["video_path"])
+        if v.get("size_bytes") is None:        # a video added before its size was kept: now, if the file is there
+            with contextlib.suppress(OSError):
+                v["size_bytes"] = path.stat().st_size
+        return {"video_folder": str(path.parent), **(v.get("fields") or {}),
+                "video_frames": v["n_frames"], "video_fps": round(float(v["fps"]), 4), "video_width": v["width"],
+                "video_height": v["height"], "video_bytes": v.get("size_bytes", "")}
+
+    def _video_rows(pid: str) -> list[dict]:
+        """Every video of the project, one row each, with how many labels it has and whether it is finished."""
+        return [{"video_id": v["video_id"], "video": Path(v["video_path"]).name, **_about(v),
+                 "labels": _counts(pid, v["video_id"]), "finished": "yes" if v.get("finished") else "no"}
+                for v in _proj(pid).videos]
+
+    def _as_csv(columns: list[str], rows: list[dict]) -> bytes:
+        """Rows as CSV. It starts with the mark Excel needs to read accents (é, ñ, ü) correctly."""
         buf = io.StringIO()
-        w = csv.DictWriter(buf, fieldnames=COLUMNS, extrasaction="ignore")
+        w = csv.DictWriter(buf, fieldnames=columns, extrasaction="ignore")
         w.writeheader()
-        w.writerows(_rows(pid))
+        w.writerows(rows)
         return buf.getvalue().encode("utf-8-sig")
+
+    def _csv(pid: str) -> bytes:
+        return _as_csv(COLUMNS, _rows(pid))
+
+    def _write(path: Path, data: bytes) -> None:
+        tmp = tmp_beside(path)
+        tmp.write_bytes(data)
+        try:
+            os.replace(tmp, path)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def _keep_copy(pid: str) -> None:
         """After every change, write the project's labels to ``labels.csv`` in its folder: a copy anyone
         can read, there without having to remember to export. Never lets a change fail: a copy that
         cannot be written now (it is open in Excel, which locks it) is written at the next change."""
-        with contextlib.suppress(Exception), labels.lock:
-            path = _proj(pid).path / SAVED_COPY
-            tmp = tmp_beside(path)
-            tmp.write_bytes(_csv(pid))
+        with labels.lock:
+            for name, make in ((SAVED_COPY, lambda: _csv(pid)), (SAVED_VIDEOS, lambda: _as_csv(VIDEO_COLUMNS, _video_rows(pid)))):
+                with contextlib.suppress(Exception):
+                    _write(_proj(pid).path / name, make())
+
+    # ---- a copy beside the videos, when asked: the labels then travel with the videos ----
+    def _homes(pid: str) -> dict[str, list[dict]]:
+        """The folders the project's videos are in, each with its videos: the folder that was added
+        whole, or for a video added on its own, the folder it is in."""
+        out: dict[str, list[dict]] = {}
+        for v in _proj(pid).videos:
+            out.setdefault(str(v.get("source_root") or Path(v["video_path"]).parent), []).append(v)
+        return out
+
+    @app.get("/api/projects/{pid}/beside")
+    def beside(pid: str):
+        """Where "Save a copy beside the videos" would write, before it does."""
+        return [{"folder": str(Path(home) / BESIDE), "videos": len(vs), "there": Path(home).is_dir()} for home, vs in _homes(pid).items()]
+
+    @app.post("/api/projects/{pid}/beside")
+    def save_beside(pid: str, body: Confirm):
+        """Write the labels of each folder's videos into ``wml-labels`` in that folder: two small files
+        named for the project. Nothing else there is touched, and it only happens when asked."""
+        if not body.confirm:
+            raise HTTPException(400, "not confirmed")
+        rows, vrows, out = _rows(pid), _video_rows(pid), []
+        for home, vs in _homes(pid).items():
+            ids, dest = {v["video_id"] for v in vs}, Path(home) / BESIDE
+            entry = {"folder": str(dest), "videos": len(vs), "labels": sum(r["video_id"] in ids for r in rows)}
             try:
-                os.replace(tmp, path)
-            except OSError:
-                tmp.unlink(missing_ok=True)
+                if not Path(home).is_dir():
+                    raise OSError("this folder is not there now (a drive that is not connected?)")
+                dest.mkdir(exist_ok=True)
+                _write(dest / f"{pid}-{SAVED_COPY}", _as_csv(COLUMNS, [r for r in rows if r["video_id"] in ids]))
+                _write(dest / f"{pid}-{SAVED_VIDEOS}", _as_csv(VIDEO_COLUMNS, [r for r in vrows if r["video_id"] in ids]))
+                entry["ok"] = True
+            except OSError as e:
+                entry.update(ok=False, why=e.strerror or str(e))
+            out.append(entry)
+        return out
 
     def _attachment(pid: str, ext: str) -> dict:
         """The download's name: the project's and the day's, so yesterday's export is told from today's.
@@ -454,6 +535,10 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
         ws.append(COLUMNS)
         for r in _rows(pid):
             ws.append([r.get(c, "") for c in COLUMNS])
+        ws = wb.create_sheet("videos")
+        ws.append(VIDEO_COLUMNS)
+        for r in _video_rows(pid):
+            ws.append([r.get(c, "") for c in VIDEO_COLUMNS])
         buf = io.BytesIO()
         wb.save(buf)
         return Response(content=buf.getvalue(), headers=_attachment(pid, "xlsx"),

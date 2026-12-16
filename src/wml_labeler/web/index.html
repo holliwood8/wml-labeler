@@ -24,7 +24,7 @@
   header .grow { flex: 1; }
   #saved { color: var(--dim); font-size: 12.5px; white-space: nowrap; }
   #saved.good { color: var(--good); } #saved.bad { color: var(--bad); font-weight: 600; }
-  main { max-width: 1500px; margin: 0 auto; padding: 16px 20px 44px; }
+  main { max-width: 2800px; margin: 0 auto; padding: 12px 20px 30px; }
   button { background: var(--btn); color: var(--text); border: 1px solid var(--border-strong); border-radius: var(--radius);
            padding: 6px 12px; font: inherit; font-size: 13.5px; cursor: pointer; white-space: nowrap; }
   button:hover:not(:disabled) { background: var(--btn-hover); border-color: #47505f; }
@@ -55,11 +55,11 @@
   .chip .sw { width: 11px; height: 11px; border-radius: 3px; box-shadow: 0 0 0 1px rgba(0,0,0,.35); }
   .chip kbd, kbd { font: inherit; font-size: 11.5px; color: var(--text); background: #2b323f; border: 1px solid #47505f;
                    border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; min-width: 18px; text-align: center; display: inline-block; }
-  #work { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; margin-top: 12px; align-items: start; }
+  #work { display: grid; grid-template-columns: minmax(0, 1fr) clamp(320px, 21vw, 480px); gap: 16px; margin-top: 12px; align-items: start; }
   @media (max-width: 1000px) { #work { grid-template-columns: 1fr; } }
   #stage { position: relative; background: #000; border-radius: 12px; overflow: hidden; line-height: 0;
            box-shadow: var(--shadow); border: 1px solid #05070a; display: flex; justify-content: center; }
-  #frame { display: block; max-width: 100%; max-height: 62vh; }
+  #frame { display: block; max-width: 100%; height: auto; }   /* its width: fit(), as large as the window allows */
   #stageNote { position: absolute; left: 0; right: 0; bottom: 0; padding: 8px 12px; line-height: 1.4; font-size: 13px;
                background: rgba(14,17,23,.82); color: var(--warn); }
   #stageNote:empty { display: none; }
@@ -106,7 +106,7 @@
            border-radius: 10px; padding: 9px 16px; z-index: 80; box-shadow: var(--shadow); max-width: 80vw; }
   #toast.bad { border-color: #a5495a; color: #ffd9de; } #toast:empty { display: none; }
   #updateBtn.new { border-color: var(--warn); color: var(--warn); font-weight: 600; }
-  footer { max-width: 1500px; margin: 0 auto; padding: 0 20px 26px; color: var(--mute); font-size: 12.5px; display: flex; gap: 8px 14px; flex-wrap: wrap; align-items: center; }
+  footer { max-width: 2800px; margin: 0 auto; padding: 0 20px 26px; color: var(--mute); font-size: 12.5px; display: flex; gap: 8px 14px; flex-wrap: wrap; align-items: center; }
   footer code { color: var(--dim); font: inherit; word-break: break-all; }
   pre.log { background: #0c0e13; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px; white-space: pre-wrap; max-height: 30vh; overflow: auto; color: var(--dim); }
   [hidden] { display: none !important; }
@@ -123,6 +123,7 @@
     <div class="menu-items">
       <button id="exportXlsx">Labels for Excel (.xlsx)<span class="sub">one row per label, for every video of this project</span></button>
       <button id="exportCsv">Labels as CSV<span class="sub">the same list as plain text, for analysis programs</span></button>
+      <button id="exportBeside">Save a copy beside the videos<span class="sub">in a folder named wml-labels inside the videos' own folder, so the labels travel with the videos</span></button>
     </div>
   </details>
   <button id="updateBtn" title="See whether there is a newer version of the labeler, and get it">Update</button>
@@ -265,6 +266,7 @@ function wireHeader() {
     await saving;   // a change still on its way to the disk is in the file
     location.assign(`/api/projects/${encodeURIComponent(S.pid)}/labels.${ext}`);
   });
+  $("exportBeside").addEventListener("click", () => { $("exportMenu").open = false; besideDialog(); });
   $("updateBtn").addEventListener("click", updateDialog);
   $("helpBtn").addEventListener("click", helpDialog);
   document.addEventListener("click", (e) => { for (const m of document.querySelectorAll("details.menu[open]")) if (!m.contains(e.target)) m.open = false; });
@@ -285,6 +287,7 @@ function renderProject() {
   R.pos = el("span", { class: "status mono" });
   R.prev = el("button", { title: "Previous video", onclick: () => stepVideo(-1) }, "◀");
   R.next = el("button", { title: "Next video", onclick: () => stepVideo(1) }, "▶");
+  R.done = el("input", { type: "checkbox", onchange: (e) => { e.target.blur(); setFinished(e.target.checked); } });   // blur: the keys go on working
   R.banner = el("div", { class: "banner", hidden: true });
   R.canvas = el("canvas", { id: "frame" });
   R.note = el("div", { id: "stageNote" });
@@ -296,8 +299,8 @@ function renderProject() {
     onchange: (e) => { seek(+e.target.value); e.target.blur(); } });
   R.undo = el("button", { title: "Take back the last change (Ctrl+Z)", onclick: undo }, "↶ Undo");
   R.redo = el("button", { title: "Do it again (Ctrl+Shift+Z)", onclick: redo }, "↷ Redo");
-  R.chips = el("div", { class: "row", style: "margin-top: 10px" });
-  R.hint = el("div", { class: "status", style: "margin-top: 8px; min-height: 21px" });
+  R.chips = el("div", { class: "row", style: "margin-top: 0; flex: 1" });
+  R.hint = el("div", { class: "status", style: "margin-top: 6px; min-height: 21px" });
   R.timeline = el("canvas", { id: "timeline" });
   R.selCard = el("div", { class: "card" });
   R.list = el("div", { id: "boutList" });
@@ -305,7 +308,9 @@ function renderProject() {
   const step = (d, label, title) => el("button", { title, onclick: () => seek(S.frame + d) }, label);
   $("main").replaceChildren(
     el("div", { class: "row", style: "margin-top: 0" },
-      el("span", { class: "stg" }, "① Video"), R.prev, R.pick, R.next, R.pos,
+      el("span", { class: "stg" }, "① Video"), R.prev, R.pick, R.next,
+      el("label", { class: "chip", style: "cursor: pointer", title: "Tick when you have labelled this video to its end. A finished video with no labels then means: watched, and none of the behaviours happened. It is written in videos.csv." }, R.done, "Finished"),
+      R.pos,
       el("button", { onclick: addVideosDialog, title: "Add more videos to this project" }, "＋ Add videos…"),
       el("button", { class: "danger", onclick: removeVideoDialog, title: "Take this video out of the project. The video file itself is kept." }, "Remove video…")),
     R.banner,
@@ -317,10 +322,9 @@ function renderProject() {
           step(1, "▶", "One frame forward (→)"), step(Math.round(fps()), "1 s ⟫", "One second forward (Shift+→)"),
           el("span", { class: "muted" }, "Speed"), R.speed, R.time, el("span", { class: "muted" }, "frame"), R.frameBox,
           el("span", { style: "flex: 1" }), R.undo, R.redo),
-        el("div", { class: "row", style: "margin-top: 14px" }, el("span", { class: "stg" }, "② Label"),
-          el("span", { class: "status" }, "Press a behaviour's number where it starts, and again where it ends. Or drag on its row below."),
-          el("span", { style: "flex: 1" }), el("button", { onclick: behaviorsDialog, title: "Add, rename, recolour or remove behaviours" }, "Edit behaviours…")),
-        R.chips, R.hint, R.timeline),
+        el("div", { class: "row", style: "margin-top: 12px; flex-wrap: nowrap; align-items: flex-start" }, el("span", { class: "stg", style: "margin-top: 7px" }, "② Label"), R.chips,
+          el("button", { onclick: behaviorsDialog, title: "Add, rename, recolour or remove behaviours", style: "white-space: nowrap" }, "Edit behaviours…")),
+        R.hint, R.timeline),
       el("div", { id: "side" }, R.selCard, el("div", { class: "card" }, R.listHead, R.list))));
   wireTimeline();
   renderVideoBar(); renderChips(); renderSide(); renderMissing();
@@ -330,7 +334,7 @@ function renderVideoBar() {
   const vs = S.project.videos;
   // videos added as a folder know their participant, session, trial: the list is grouped by participant
   const option = (v) => el("option", { value: v.video_id },
-    `${[v.fields?.session, v.fields?.trial].filter(Boolean).map((x) => `${x} · `).join("")}${v.name}${v.bouts ? `  ·  ${v.bouts} label${v.bouts === 1 ? "" : "s"}` : ""}${v.missing ? "  ·  ⚠ file not found" : ""}`);
+    `${v.finished ? "✓ " : ""}${[v.fields?.session, v.fields?.trial].filter(Boolean).map((x) => `${x} · `).join("")}${v.name}${v.bouts ? `  ·  ${v.bouts} label${v.bouts === 1 ? "" : "s"}` : ""}${v.missing ? "  ·  ⚠ file not found" : ""}`);
   if (vs.some((v) => v.fields?.participant)) {
     const groups = new Map();
     for (const v of vs) { const k = v.fields?.participant ?? "Other videos"; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(v); }
@@ -339,8 +343,16 @@ function renderVideoBar() {
   if (S.vid) R.pick.value = S.vid;
   const i = vs.findIndex((v) => v.video_id === S.vid), f = vs[i]?.fields ?? {};
   const what = [f.participant, f.session, f.trial, f.view].filter(Boolean).join(" › ");
-  R.pos.textContent = [vs.length > 1 ? `${i + 1} / ${vs.length}` : "", what].filter(Boolean).join("   ·   ");
+  const nDone = vs.filter((v) => v.finished).length;
+  R.pos.textContent = [vs.length > 1 ? `${i + 1} / ${vs.length}` : "", vs.length > 1 && nDone ? `${nDone} finished` : "", what].filter(Boolean).join("   ·   ");
+  R.done.checked = !!vs[i]?.finished;
   R.prev.disabled = i <= 0; R.next.disabled = i < 0 || i >= vs.length - 1;
+}
+async function setFinished(yes) {
+  const v = S.video;
+  try { Object.assign(v, await api(`/projects/${encodeURIComponent(S.pid)}/videos/${encodeURIComponent(v.video_id)}/finished`, { method: "PUT", json: { finished: yes } })); saved("good"); }
+  catch (err) { toast(err.message, true); }
+  renderVideoBar();
 }
 const stepVideo = (d) => { const vs = S.project.videos, i = vs.findIndex((v) => v.video_id === S.vid) + d; if (vs[i]) openVideo(vs[i].video_id); };
 
@@ -365,13 +377,25 @@ function renderChips() {
   const marking = [...S.pending].map(([bid, f]) => `${behavior(bid)?.name} from ${fmt(f)}`);
   R.hint.replaceChildren(...(marking.length
     ? [el("b", { style: "color: var(--warn)" }, `Marking ${marking.join(", ")}. `), "Go to where it ends and press the same number again. Esc cancels."]
-    : []));
+    : ["Press a behaviour's number where it starts, and again where it ends. Or drag on its row below."]));
 }
 
 // ---------------------------------------------------------------- a video
 let gen = 0;            // which video the frames in flight belong to
 const frames = new Map();   // frame index -> Image (loaded or loading)
-const MAXW = () => Math.min(S.video.width, 1280);
+// the picture is asked for no wider than it is shown: more on a large or sharp screen, where 1280 would look soft
+const MAXW = () => Math.min(S.video.width, innerWidth * (devicePixelRatio || 1) > 2100 ? 1920 : 1280);
+// The picture takes the room the window has: as wide as its column, and as tall as leaves the buttons
+// and the timeline under it on the screen. A small video is enlarged, a large monitor is used.
+function fit() {
+  if (!R.canvas || !S.video) return;
+  const stage = R.canvas.parentElement, col = stage.parentElement, ar = S.video.width / S.video.height;
+  const rest = stage.getBoundingClientRect().top + scrollY + (col.offsetHeight - stage.offsetHeight) + 22;
+  // never less than a good half of the window's height: on a small screen the page scrolls a little instead
+  const w = Math.floor(Math.min(col.clientWidth - 2, Math.max(0.62 * innerHeight, innerHeight - rest) * ar));
+  if (R.canvas.style.width !== `${w}px`) R.canvas.style.width = `${w}px`;
+}
+addEventListener("resize", fit);
 const frameUrl = (i) => `/api/projects/${encodeURIComponent(S.pid)}/frame/${encodeURIComponent(S.vid)}/${i}.jpg?w=${MAXW()}`;
 
 async function openVideo(vid) {
@@ -391,7 +415,7 @@ async function openVideo(vid) {
   try { S.bouts = await api(`/projects/${encodeURIComponent(S.pid)}/labels/${encodeURIComponent(vid)}`); }
   catch (err) { S.bouts = {}; toast(err.message, true); }
   saved("", "");
-  renderVideoBar(); renderChips(); renderSide(); seek(0);
+  renderVideoBar(); renderChips(); renderSide(); seek(0); fit();
 }
 
 function want(i) {
@@ -678,7 +702,7 @@ function wireTimeline() {
     drawTimeline();
   }, { passive: false });
   c.addEventListener("dblclick", (ev) => { if (pos(ev)[1] < RULER) { S.v0 = 0; S.v1 = N(); drawTimeline(); } });
-  new ResizeObserver(drawTimeline).observe(c);
+  new ResizeObserver(() => { drawTimeline(); fit(); }).observe(c);
 }
 // while an edge is dragged, show the label as it will be
 function edgePreview(d) {
@@ -860,6 +884,23 @@ function removeVideoDialog() {
   if (!v) return;
   dialog("Remove this video from the project?", `${v.name}${v.bouts ? `, and its ${v.bouts} label${v.bouts === 1 ? "" : "s"},` : ""} will be taken out of this project. The video file itself is kept. This cannot be undone.`,
     [], "Remove", async () => { await api(`/projects/${encodeURIComponent(S.pid)}/videos/${encodeURIComponent(v.video_id)}`, { method: "DELETE" }); await openProject(S.pid); }, true);
+}
+async function besideDialog() {
+  await saving;
+  const base = `/projects/${encodeURIComponent(S.pid)}/beside`;
+  let where;
+  try { where = await api(base); } catch (err) { return toast(err.message, true); }
+  if (!where.length) return toast("This project has no videos yet.");
+  const line = (x, extra) => el("div", { style: "margin: 6px 0" }, el("code", { style: "word-break: break-all" }, x.folder), el("div", { class: "sub" }, extra));
+  dialog("Save a copy beside the videos?",
+    `Two small files, ${S.pid}-labels.csv and ${S.pid}-videos.csv, are written into a folder named wml-labels inside the videos' folder. Whoever gets the videos' folder then has the labels too. The videos are not touched, and your labels stay where they are as well. It is a copy of how the labels are now: do it again after labelling more.`,
+    where.map((x) => line(x, `${x.videos} video${x.videos === 1 ? "" : "s"}${x.there ? "" : " · ⚠ this folder is not there now"}`)),
+    "Save the copy", async () => {
+      const done = await api(base, { method: "POST", json: { confirm: true } });
+      const bad = done.filter((x) => !x.ok), good = done.length - bad.length;
+      if (bad.length) throw new Error(`${good ? `Saved in ${good} folder${good === 1 ? "" : "s"}, but not` : "Not saved"} in ${bad.map((x) => `${x.folder} (${x.why})`).join("; ")}. A folder you may only read cannot take the copy: use Export instead.`);
+      toast(`Saved beside the videos, in ${good} folder${good === 1 ? "" : "s"} named wml-labels.`, false, 7000);
+    });
 }
 function behaviorsDialog() {
   const rows = behaviors().map((b) => ({ ...b }));

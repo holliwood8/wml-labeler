@@ -456,6 +456,52 @@ def test_a_folder_is_added_whole_its_structure_is_in_the_export_and_it_is_found_
 
 
 # ---------------------------------------------------------------- updating
+def test_the_export_says_which_file_each_label_was_made_on_and_lists_every_video_finished_or_not(tmp_path, videos):
+    root = tmp_path / "projects"
+    client = TestClient(create_app(Settings(projects_root=root), ProjectStore(root)))
+    pid, (a, b) = project(client, videos, ("walk_frontal.mp4", "walk_sagittal.avi"))
+    client.put(f"/api/projects/{pid}/labels/{a}", json=[{"behavior_id": 0, "start": 30, "end": 60}])
+    table = lambda data: list(csv.DictReader(io.StringIO(data.decode("utf-8-sig"))))
+    row = table(client.get(f"/api/projects/{pid}/labels.csv").content)[0]
+    size = str(videos[1]["walk_frontal.mp4"].stat().st_size)
+    assert [row[c] for c in ("video_frames", "video_fps", "video_width", "video_height", "video_bytes")] == [str(N), "30.0", str(W), str(H), size]
+    # a video with no label has a row too, and a tick says whether it was watched to its end
+    assert client.put(f"/api/projects/{pid}/videos/{b}/finished", json={"finished": True}).json()["finished"] is True
+    vids = table((root / pid / "videos.csv").read_bytes())
+    assert [(v["video"], v["labels"], v["finished"], v["video_frames"]) for v in vids] == [("walk_frontal.mp4", "1", "no", str(N)), ("walk_sagittal.avi", "0", "yes", str(N))]
+    from openpyxl import load_workbook
+    wb = load_workbook(io.BytesIO(client.get(f"/api/projects/{pid}/labels.xlsx").content))
+    assert wb.sheetnames == ["labels", "videos"] and [r[-1].value for r in wb["videos"].iter_rows(min_row=2)] == ["no", "yes"]
+    client = TestClient(create_app(Settings(projects_root=root), ProjectStore(root)))   # the tick is kept
+    assert [v["finished"] for v in client.get(f"/api/projects/{pid}").json()["videos"]] == [False, True]
+    assert client.put(f"/api/projects/{pid}/videos/nope/finished", json={"finished": True}).status_code == 404
+
+
+def test_a_copy_is_saved_beside_the_videos_only_when_asked_each_folder_with_its_own_videos(tmp_path, videos, client):
+    study = tree(tmp_path / "Gait study", videos, ["P01/walk.mp4", "P02/walk.mp4"])
+    alone = tree(tmp_path / "elsewhere", videos, ["extra.mp4"])
+    pid = client.post("/api/projects", json={"name": "Étude"}).json()["pid"]
+    ids = [v["video_id"] for v in client.post(f"/api/projects/{pid}/folders", json={"path": str(study)}).json()["added"]]
+    client.post(f"/api/projects/{pid}/videos", json={"paths": [str(alone / "extra.mp4")]})
+    client.put(f"/api/projects/{pid}/labels/{ids[1]}", json=[{"behavior_id": 0, "start": 5, "end": 9}])
+    assert not (study / "wml-labels").exists() and not (alone / "wml-labels").exists()      # labelling writes nothing there
+    assert [(x["folder"], x["videos"], x["there"]) for x in client.get(f"/api/projects/{pid}/beside").json()] == [(str(study / "wml-labels"), 2, True), (str(alone / "wml-labels"), 1, True)]
+    assert client.post(f"/api/projects/{pid}/beside", json={"confirm": False}).status_code == 400
+    done = client.post(f"/api/projects/{pid}/beside", json={"confirm": True}).json()
+    assert [(x["ok"], x["videos"], x["labels"]) for x in done] == [(True, 2, 1), (True, 1, 0)]
+    table = lambda path: list(csv.DictReader(io.StringIO(path.read_bytes().decode("utf-8-sig"))))
+    assert sorted(f.name for f in (study / "wml-labels").iterdir()) == [f"{pid}-labels.csv", f"{pid}-videos.csv"]
+    assert [(r["participant"], r["start_frame"]) for r in table(study / "wml-labels" / f"{pid}-labels.csv")] == [("P02", "5")]
+    assert [r["video"] for r in table(study / "wml-labels" / f"{pid}-videos.csv")] == ["walk.mp4", "walk.mp4"]
+    assert [r["video"] for r in table(alone / "wml-labels" / f"{pid}-videos.csv")] == ["extra.mp4"]      # not the study's videos
+    assert sorted(f.name for f in study.iterdir()) == ["P01", "P02", "wml-labels"]          # nothing else was touched
+    # a folder that is gone (a drive not connected) is said, and the others still get their copy
+    (alone / "extra.mp4").unlink(); (alone / "wml-labels" / f"{pid}-labels.csv").unlink(); (alone / "wml-labels" / f"{pid}-videos.csv").unlink()
+    (alone / "wml-labels").rmdir(); alone.rmdir()
+    done = client.post(f"/api/projects/{pid}/beside", json={"confirm": True}).json()
+    assert [x["ok"] for x in done] == [True, False] and "not there" in done[1]["why"]
+
+
 def test_the_update_says_what_it_knows_and_only_asks_the_internet_when_allowed(tmp_path, monkeypatch):
     from wml_labeler import update
 

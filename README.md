@@ -212,6 +212,7 @@ Click **⬇ Export** then **Labels for Excel (.xlsx)**. A file named after the p
 | `start_frame`, `end_frame`, `n_frames` | the same in video pictures (frames), counted from 0. `end_frame` is the first frame after the label |
 | `video_folder` | the folder the video is in. Two videos can have the same file name (`patient01/walk.mp4`, `patient02/walk.mp4`): this tells them apart |
 | `participant`, `session`, `trial`, `view`, `group` | what the video is, for videos added as a whole folder (see *Adding a whole folder*); empty for a level the folders do not have |
+| `video_frames`, `video_fps`, `video_width`, `video_height`, `video_bytes` | which file the label was made on: how many pictures it has, how many a second, the picture's size and the file's size. Whoever uses the labels later can check they have the same file |
 
 The other columns (`video_id`, `track`, `target`, `object`, `value`, `source`, …) are kept so the file
 has the same layout as Lara's Labeler's; here they can be ignored.
@@ -221,7 +222,28 @@ each export is the complete, current list. **This file is what you send to whoev
 labels.** It contains file names, folder names and times only, no pictures. (If a file or folder name
 identifies a patient, so does this file.)
 
-**Labels as CSV** in the same menu gives the same list as plain text, for analysis programs.
+The Excel file has a second sheet, **videos**: one line for every video of the project, also those
+with no label, with how many labels each has and whether it is **finished** (see below).
+
+**Labels as CSV** in the same menu gives the label list as plain text, for analysis programs.
+
+### Finished videos
+
+When you have labelled a video to its end, tick **Finished** beside the video's name. A ✓ then shows
+in the list of videos, so you see what is left to do. It also answers a question the labels alone
+cannot: a finished video with no labels means *watched, and none of the behaviours happened*, while
+an unfinished one with no labels just has not been done yet. Untick it if you go back to the video.
+
+### Keeping the labels with the videos
+
+If you will hand the videos' folder to someone (on a drive, or a shared folder), the labels can go
+with it: **⬇ Export** then **Save a copy beside the videos**. The labeler shows where it will write
+and asks first. It then makes a folder named `wml-labels` inside the videos' folder, with two small
+files named after the project (`gait-study-labels.csv` and `gait-study-videos.csv`). The videos are
+not touched. It is a copy of the labels as they are at that moment: do it again after labelling more.
+For a folder you added whole, the copy goes at the top of that folder; for a video added on its own,
+into the folder it is in. On a folder you are only allowed to read, the labeler says it could not
+save: use Export instead.
 
 You do not have to export to have this list: the labeler keeps a copy, `labels.csv`, in each project's
 folder and rewrites it after every change (see *Where the labels live* below).
@@ -234,10 +256,12 @@ folder and rewrites it after every change (see *Where the labels live* below).
   - `labels.csv` is the complete, current list of that project's labels, rewritten after every
     change. It opens in Excel. Look at it or copy it whenever you like; do not edit it (the labeler
     writes over it).
+  - `videos.csv` is the list of that project's videos, kept the same way: one line each, with how
+    many labels it has and whether it is finished.
   - `labels/` and `project.json` are the labeler's own working files. Leave them as they are.
 
-  **To back up your work, copy the `behavior-labels` folder.** Nothing is ever written beside your
-  videos.
+  **To back up your work, copy the `behavior-labels` folder.** Nothing is written beside your
+  videos unless you ask for it with **Save a copy beside the videos**.
 - **Keeping the labels somewhere else** (a drive that is backed up, say): make the icon with that
   folder, `wml-labeler "D:\gait labels" --desktop-icon`, or start the labeler from a terminal with
   `wml-labeler "D:\gait labels"`.

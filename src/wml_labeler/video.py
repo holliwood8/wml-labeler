@@ -23,6 +23,8 @@ import numpy as np
 PROBE_AT = (1, 17, 40, 150, 333, 599)
 #: reading back from frame i in a file that cannot be jumped in, the frames before i are kept too
 RUN_BACK = 40
+#: an asked-for frame this close ahead of the reader is reached by reading on, keeping the frames between
+READ_ON = 32
 
 
 class OpenVideo:
@@ -85,6 +87,11 @@ class OpenVideo:
     def behind(self, idx: int) -> bool:
         """Would reaching ``idx`` mean starting from the beginning again?"""
         return not self.exact and (self._next < 0 or idx < self._next)
+
+    def just_before(self, idx: int) -> int:
+        """Where to start reading to reach ``idx``: the reader's own place when ``idx`` is a little
+        ahead of it (so the frames between are read on, not jumped over), else ``idx`` itself."""
+        return self._next if 0 <= self._next < idx <= self._next + READ_ON else idx
 
     def run(self, start: int, end: int, each) -> None:
         """Frames ``start`` to ``end`` (included), read in one go: ``each(i, picture)`` for every one."""
@@ -235,20 +242,22 @@ class VideoManager:
         if idx < 0 or idx >= self._entry(pid, vid)["n_frames"]:
             raise IndexError(idx)
         ov = self._get(pid, vid)
-        if ov.exact:
-            got = {idx: encode_jpeg(ov.frame(idx), self._quality, max_width)}
-        else:
-            # A file that cannot be jumped in is read from its beginning to go back. The page asks for
-            # the frames before the one on screen too, one request each: so one such read keeps the
-            # frames leading up to it, and the requests behind it find them here.
-            with ov.one_at_a_time:
-                with self._lock:
-                    hit = self._frames.get(key)
-                if hit is not None:
-                    return hit
-                got = {}
+        # The page asks for many frames at once, one request each, and they do not arrive in order.
+        # Served as they come, every request that is not the reader's next frame is a jump in the file
+        # (back to a keyframe, then decoding forward): several times slower than reading on, and too
+        # slow to play on a modest computer. So one read at a time per video, and a read keeps every
+        # frame it passes: the requests for those find them here.
+        with ov.one_at_a_time:
+            with self._lock:
+                hit = self._frames.get(key)
+            if hit is not None:
+                return hit
+            got = {}
+            if ov.exact:
+                start = ov.just_before(idx)
+            else:   # cannot be jumped in: read from its beginning to go back, keeping the frames leading up
                 start = max(0, idx - RUN_BACK) if ov.behind(idx) else idx
-                ov.run(start, idx, lambda i, img: got.__setitem__(i, encode_jpeg(img, self._quality, max_width)))
+            ov.run(start, idx, lambda i, img: got.__setitem__(i, encode_jpeg(img, self._quality, max_width)))
         with self._lock:
             for i, data in got.items():
                 self._frames[(pid, vid, i, max_width)] = data

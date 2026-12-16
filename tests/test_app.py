@@ -118,6 +118,28 @@ def test_frame_i_is_the_files_frame_i_in_any_order(client, videos, name):
     assert client.get(f"/api/projects/{pid}/frame/{vid}/-1.jpg").status_code == 404
 
 
+@pytest.mark.parametrize("name", list(FORMATS))
+def test_frames_asked_for_together_are_read_in_one_pass_and_each_is_the_right_one(client, videos, name, monkeypatch):
+    """The page asks for the frames ahead all at once. Each must still be its own frame, and the file
+    must be read on through them, not jumped in once per request (too slow to play on a laptop)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from wml_labeler import video
+
+    jumps = []
+    go = video.OpenVideo._go
+    monkeypatch.setattr(video.OpenVideo, "_go", lambda self, idx: (jumps.append(idx) if idx != self._next else None, go(self, idx))[1])
+    pid, (vid,) = project(client, videos, (name,))
+    get = lambda i: client.get(f"/api/projects/{pid}/frame/{vid}/{i}.jpg").content
+    jumps.clear()                                   # adding the video looked at a few frames of its own
+    asked = [10, 13, 11, 12, 16, 14, 15, 19, 17, 18, 22, 20, 21, 25, 23, 24]   # as they arrive: not in order
+    assert [read_number(get(i)) for i in asked] == asked
+    assert len(jumps) <= 1, f"the file was jumped in at {jumps} for one run of frames"
+    together = [44, 41, 40, 43, 42, 47, 45, 46, 49, 48, 50, 53, 52, 51, 54, 55]
+    with ThreadPoolExecutor(6) as pool:
+        assert [read_number(g) for g in pool.map(get, together)] == together
+
+
 def test_a_wide_frame_is_sent_smaller_when_asked(tmp_path, client):
     big = tmp_path / "big.avi"
     out = cv2.VideoWriter(str(big), cv2.VideoWriter_fourcc(*"MJPG"), 30, (640, 360))

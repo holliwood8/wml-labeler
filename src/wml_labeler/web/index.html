@@ -429,15 +429,17 @@ function seek(f, fromPlay = false) {
 }
 
 // ---------------------------------------------------------------- playback
-let clock = null, raf = 0;
+let clock = null, raf = 0, waiting = 0;
+const LOADING = "Loading the video… it will go on by itself. A lower speed plays more smoothly.";
 function play() {
   if (!S.video || S.video.missing) return;
   if (S.frame >= N() - 1) seek(0);
-  S.playing = true; clock = null; R.play.textContent = "❚❚ Pause"; R.play.classList.remove("primary");
+  S.playing = true; clock = null; waiting = 0; R.play.textContent = "❚❚ Pause"; R.play.classList.remove("primary");
   prefetch(); raf = requestAnimationFrame(tick);
 }
 function stop() {
-  S.playing = false; cancelAnimationFrame(raf);
+  S.playing = false; cancelAnimationFrame(raf); waiting = 0;
+  if (R.note && R.note.textContent === LOADING) R.note.textContent = "";
   if (R.play) { R.play.textContent = "▶ Play"; R.play.classList.add("primary"); }
 }
 function tick(now) {
@@ -453,7 +455,10 @@ function tick(now) {
     // never show a frame that has not arrived: wait for it rather than jump over it
     let f = target;
     while (f > S.frame && !frames.get(f)?.ready) f--;
-    if (f > S.frame) seek(f, true);
+    if (f > S.frame) { seek(f, true); waiting = 0; }
+    else if (!waiting) waiting = now;
+    // frames are arriving slower than the video plays: say so, or it looks as if Play had stopped by itself
+    else if (now - waiting > 700 && !R.note.textContent) R.note.textContent = LOADING;
     if (f < target) clock = { t: now, f: S.frame };
     prefetch();
   }

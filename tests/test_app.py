@@ -167,6 +167,44 @@ def test_labels_join_when_they_touch_and_rows_are_replaced_whole(client, videos)
     assert client.get(f"/api/projects/{pid}").json()["videos"][0]["bouts"] == 3
 
 
+def test_a_behaviours_number_and_text_id_are_given_once_and_never_change_or_come_back(tmp_path, videos):
+    root = tmp_path / "projects"
+    client = TestClient(create_app(Settings(projects_root=root), ProjectStore(root)))
+    pid, (vid,) = project(client, videos)
+    base = f"/api/projects/{pid}/behaviors"
+    beh = lambda: {b["id"]: b for b in client.get(f"/api/projects/{pid}").json()["behaviors"]}
+    # the study's behaviours start with Wilson Motor Lab's own ids
+    assert [b["code"] for b in beh().values()] == ["walking", "standing", "sitting", "reaching", "grasping", "hand-flapping", "rocking", "other"]
+    client.put(f"/api/projects/{pid}/labels/{vid}", json=[{"behavior_id": 5, "start": 10, "end": 20}])
+    assert client.put(f"{base}/5", json={"name": "Flapping (hands)", "key": "6"}).json()["code"] == "hand-flapping"   # renamed: same id
+    row = next(csv.DictReader(io.StringIO(client.get(f"/api/projects/{pid}/labels.csv").content.decode("utf-8-sig"))))
+    assert (row["behavior"], row["behavior_id"], row["behavior_code"]) == ("Flapping (hands)", "5", "hand-flapping")
+    new = client.post(base, json={"name": "Toe walking"}).json()
+    assert (new["id"], new["code"]) == (8, "toe-walking")
+    assert client.post(base, json={"name": "Hand flapping"}).json()["code"] == "hand-flapping-2"     # the name is free again, the id is not
+    assert client.delete(f"{base}/8").status_code == 200
+    again = client.post(base, json={"name": "Toe walking"}).json()
+    assert (again["id"], again["code"]) == (10, "toe-walking-2")        # neither the number 8 nor its id is given to another
+    assert client.post(base, json={"name": "Étirement / 伸展"}).json()["code"] == "etirement"
+    client = TestClient(create_app(Settings(projects_root=root), ProjectStore(root)))   # a fresh start keeps all of it
+    assert {i: b["code"] for i, b in beh().items() if i >= 5} == {5: "hand-flapping", 6: "rocking", 7: "other", 9: "hand-flapping-2", 10: "toe-walking-2", 11: "etirement"}
+
+
+def test_a_project_from_before_text_ids_gets_them_from_its_names(tmp_path):
+    root = tmp_path / "projects"
+    store = ProjectStore(root)
+    pid = store.create("Old study").pid
+    path = root / pid / "project.json"
+    doc = json.loads(path.read_text())
+    doc.pop("next_behavior_id", None)
+    doc["behaviors"] = [{"id": 0, "name": "Walking", "color": "#2a78d6", "key": "1"}, {"id": 3, "name": "walking!", "color": "#7f8c9a", "key": "2"}]
+    path.write_text(json.dumps(doc))
+    client = TestClient(create_app(Settings(projects_root=root), ProjectStore(root)))
+    assert [(b["id"], b["code"]) for b in client.get(f"/api/projects/{pid}").json()["behaviors"]] == [(0, "walking"), (3, "walking-2")]
+    assert json.loads(path.read_text())["behaviors"][1]["code"] == "walking-2"      # written down, not worked out each time
+    assert client.post(f"/api/projects/{pid}/behaviors", json={"name": "Sitting"}).json()["id"] == 4
+
+
 def test_labels_survive_a_restart_and_the_csv_has_a_row_per_label(tmp_path, videos):
     root = tmp_path / "projects"
     client = TestClient(create_app(Settings(projects_root=root), ProjectStore(root)))
@@ -191,7 +229,7 @@ def test_behaviours_are_added_renamed_and_removed_only_with_their_labels_when_as
     assert client.post(base, json={"name": "spinning", "key": "1"}).status_code == 409   # the key is taken
     assert client.post(base, json={"name": "spinning", "key": " "}).json()["key"] is None
     assert client.post(base, json={"name": "looping", "key": "l"}).status_code == 422    # the page's own key
-    assert client.put(f"{base}/0", json={"name": "walk", "key": "w"}).json() == {"id": 0, "name": "walk", "color": DEFAULT_BEHAVIORS[0][1], "key": "w"}
+    assert client.put(f"{base}/0", json={"name": "walk", "key": "w"}).json() == {"id": 0, "code": "walking", "name": "walk", "color": DEFAULT_BEHAVIORS[0][1], "key": "w"}
     client.put(f"/api/projects/{pid}/labels/{vid}", json=[{"behavior_id": 0, "start": 1, "end": 9}])
     assert client.delete(f"{base}/0").status_code == 409                              # it has a label
     assert client.delete(f"{base}/0", params={"force": True}).json()["labels_removed"] == 1

@@ -17,6 +17,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -69,6 +70,18 @@ def slugify(s: str) -> str:
     return s or "item"
 
 
+def code_of(name: str, taken: set[str] = frozenset()) -> str:
+    """A behaviour's fixed text id from the name it was created with: lowercase letters, digits and
+    hyphens (``Hand flapping`` -> ``hand-flapping``), as Wilson Motor Lab writes its behaviours' ids, and
+    not one of ``taken``."""
+    plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    base = re.sub(r"[^a-z0-9]+", "-", plain.lower()).strip("-") or "behaviour"
+    code, i = base, 2
+    while code in taken:
+        code, i = f"{base}-{i}", i + 1
+    return code
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
@@ -110,7 +123,8 @@ class Project:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.manifest: dict = json.loads((path / "project.json").read_text())
-        if self._dedupe_colors():   # projects from before colors were kept unique
+        changed = self._dedupe_colors()   # projects from before colors were kept unique
+        if self._give_codes() or changed:
             self.save()
 
     # --- identity ---
@@ -354,8 +368,28 @@ class Project:
         return True
 
     # --- behaviors (stable id; labels keyed by id survive rename/recolor) ---
+    # A behaviour is a number (``id``, what the label files hold) and a text id (``code``). Both are
+    # given once, when it is made, and are never changed and never given to another behaviour, not
+    # after a rename and not after it is removed: a number or a code read in an old export always
+    # means the behaviour it meant then. Only ``name``, ``color`` and ``key`` can be edited.
     def _next_behavior_id(self) -> int:
-        return max((b["id"] for b in self.behaviors), default=-1) + 1
+        return max(max((b["id"] for b in self.behaviors), default=-1) + 1, int(self.manifest.get("next_behavior_id", 0)))
+
+    def _codes_used(self) -> set[str]:
+        return {b["code"] for b in self.behaviors if b.get("code")} | set(self.manifest.get("retired_codes", []))
+
+    def _give_codes(self) -> bool:
+        """Projects from before behaviours had a code: each takes it from its name now. True if any did."""
+        changed = False
+        for b in self.behaviors:
+            if not b.get("code"):
+                b["code"] = code_of(str(b.get("name", "")), self._codes_used())
+                changed = True
+        nxt = max((b["id"] for b in self.behaviors), default=-1) + 1
+        if int(self.manifest.get("next_behavior_id", 0)) < nxt:
+            self.manifest["next_behavior_id"] = nxt
+            changed = True
+        return changed
 
     def _colors_in_use(self, except_bid: int | None = None) -> set[str]:
         return {b["color"].lower() for b in self.behaviors if b.get("color") and b["id"] != except_bid}
@@ -378,12 +412,14 @@ class Project:
         used = self._colors_in_use()
         b = {
             "id": self._next_behavior_id(),
+            "code": code_of(name, self._codes_used()),
             "name": name,
             # colors never repeat within a project: a requested color that is taken (e.g. an import) is replaced
             "color": color if color and color.lower() not in used else pick_color(used),
             "key": key,
         }
         self.behaviors.append(b)
+        self.manifest["next_behavior_id"] = b["id"] + 1
         self.save()
         return b
 
@@ -398,12 +434,15 @@ class Project:
         if color and color.lower() in self._colors_in_use(except_bid=bid):
             raise ValueError("color already used by another behavior")
         for k, v in fields.items():
-            if v is not None:
+            if v is not None and k not in ("id", "code"):
                 b[k] = v
         self.save()
         return b
 
     def delete_behavior(self, bid: int) -> None:
+        gone = [b for b in self.behaviors if b["id"] == bid]
+        self.manifest["retired_codes"] = sorted(set(self.manifest.get("retired_codes", [])) | {b["code"] for b in gone if b.get("code")})
+        self.manifest["next_behavior_id"] = self._next_behavior_id()   # its number is not given again either
         self.behaviors[:] = [b for b in self.behaviors if b["id"] != bid]
         self.save()
 

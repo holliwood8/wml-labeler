@@ -866,14 +866,15 @@ function behaviorsDialog() {
   const gone = [];
   const table = el("table", { class: "beh" });
   const draw = () => table.replaceChildren(
-    el("tr", {}, ...["Colour", "Name", "Key", ""].map((t) => el("td", { class: "muted" }, t))),
+    el("tr", {}, ...["Colour", "Name", "Key", "Fixed id", ""].map((t) => el("td", { class: "muted" }, t))),
     ...rows.map((r, i) => el("tr", {},
       el("td", {}, el("input", { type: "color", value: r.color ?? "#888888", oninput: (e) => (r.color = e.target.value) })),
       el("td", {}, el("input", { type: "text", value: r.name ?? "", placeholder: "its name", oninput: (e) => (r.name = e.target.value) })),
       el("td", {}, el("input", { type: "text", class: "key", maxLength: 1, value: r.key ?? "", oninput: (e) => (r.key = e.target.value.toLowerCase() || null) })),
-      el("td", {}, el("button", { class: "danger", title: "Remove this behaviour", onclick: () => { if (r.id !== undefined) gone.push(r); rows.splice(i, 1); draw(); } }, "Remove")))));
+      el("td", { class: "muted", style: "font-size: 12px; white-space: nowrap", title: "What the saved files call this behaviour. It is given once and never changes, also when you rename the behaviour." }, r.id === undefined ? "given when saved" : `${r.id} · ${r.code ?? ""}`),
+      el("td", {}, el("button", { class: "danger", title: "Remove this behaviour, and every label made with it", onclick: () => { if (r.id !== undefined) gone.push(r); rows.splice(i, 1); draw(); } }, "Remove")))));
   draw();
-  const o = dialog("Behaviours", "The behaviours of this project, for all its videos. The key is what you press to mark one: a number or a letter (not space, l, [ or ]).",
+  const o = dialog("Behaviours", "The behaviours of this project, for all its videos. The key is what you press to mark one: a number or a letter (not space, l, [ or ]). Renaming changes the name only: the fixed id stays, so to mark something different, add a new behaviour. Removing a behaviour also deletes every label made with it, in all the videos of this project; you are asked once more before that happens.",
     [table, el("div", { class: "row" }, el("button", { onclick: () => { rows.push({ name: "", color: null, key: null }); draw(); table.querySelector("tr:last-child input[type=text]").focus(); } }, "＋ Add a behaviour"))],
     "Save", async () => {
       const base = `/projects/${encodeURIComponent(S.pid)}/behaviors`;

@@ -47,7 +47,7 @@ HAPPENING = 1    # laras-labeler's value for "the behaviour is happening"
 RESERVED_KEYS = set(" lL[]")
 #: the export's columns: laras-labeler's, then the folder the video is in (two videos can share a file name),
 #: and what the video is, when it was added as part of a folder: participant, session, trial, view, group
-COLUMNS = [*LabelStore.EXPORT_COLS, "video_folder", *folders.FIELDS]
+COLUMNS = [*LabelStore.EXPORT_COLS, "behavior_code", "video_folder", *folders.FIELDS]
 #: the copy of the labels the labeler keeps up to date in each project's folder
 SAVED_COPY = "labels.csv"
 
@@ -344,7 +344,7 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
         _behavior(p, bid)
         n = sum(len(labels.get_runs(pid, v["video_id"], TRACK, bid).get(bid, [])) for v in p.videos)
         if n and not force:
-            raise HTTPException(409, f"{n} label{'s' if n != 1 else ''} use this behaviour")
+            raise HTTPException(409, f"{n} label{'s use' if n != 1 else ' uses'} this behaviour")
         labels.delete_behavior(pid, bid)
         p.delete_behavior(bid)
         _keep_copy(pid)
@@ -405,8 +405,10 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
         """Every label of the project, one row per bout: laras-labeler's export columns, so its tools
         read the file, and the folder each video is in."""
         videos = {v["video_id"]: v for v in _proj(pid).videos}
+        code = {int(b["id"]): b.get("code", "") for b in _proj(pid).behaviors}
         folder = {vid: str(Path(v["video_path"]).parent) for vid, v in videos.items()}
-        return [{**r, "video_folder": folder.get(r["video_id"], ""), **(videos.get(r["video_id"], {}).get("fields") or {})}
+        return [{**r, "behavior_code": code.get(int(r["behavior_id"]), ""), "video_folder": folder.get(r["video_id"], ""),
+                 **(videos.get(r["video_id"], {}).get("fields") or {})}
                 for r in labels.export_bouts(pid, positives_only=True) if r["track"] == TRACK + 1]
 
     def _csv(pid: str) -> bytes:

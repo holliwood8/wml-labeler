@@ -166,7 +166,18 @@ Save button to remember. The bottom of the page says which folder your labels ar
 ### Changing the list of behaviours
 
 Click **Edit behaviours…** to rename a behaviour, change its colour or key, add a new one or remove
-one. Removing a behaviour that already has labels asks you first, because its labels go with it.
+one.
+
+- **Removing a behaviour deletes every label made with it**, in all the videos of the project. The
+  labeler asks you once more before it does, and it cannot be undone.
+- Each behaviour has a **fixed id**, shown in grey beside it: a number and a short name
+  (`5 · hand-flapping`). It is given when the behaviour is made and never changes, also when you
+  rename the behaviour, and it is never given to another behaviour, also after this one is removed.
+  The saved files use it, so the same behaviour is recognised in every export.
+- Renaming is for correcting a name. To mark something different, add a new behaviour instead of
+  renaming an old one.
+- Working with other people on the same study? Agree on the list first, and add behaviours with the
+  same names, so everyone's fixed ids match.
 
 ### All the keys
 
@@ -195,7 +206,8 @@ Click **⬇ Export** then **Labels for Excel (.xlsx)**. A file named after the p
 | Column | Meaning |
 |---|---|
 | `video` | the video file's name |
-| `behavior` | the behaviour |
+| `behavior` | the behaviour's name, as it is now |
+| `behavior_code`, `behavior_id` | the behaviour's fixed id, as a short name and as a number: the same in every export, also after a rename |
 | `start_sec`, `end_sec`, `duration_sec` | when it starts and ends, and how long it lasts, in seconds |
 | `start_frame`, `end_frame`, `n_frames` | the same in video pictures (frames), counted from 0. `end_frame` is the first frame after the label |
 | `video_folder` | the folder the video is in. Two videos can have the same file name (`patient01/walk.mp4`, `patient02/walk.mp4`): this tells them apart |

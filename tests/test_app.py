@@ -477,6 +477,21 @@ def test_the_export_says_which_file_each_label_was_made_on_and_lists_every_video
     assert client.put(f"/api/projects/{pid}/videos/nope/finished", json={"finished": True}).status_code == 404
 
 
+def test_the_saved_copies_are_written_again_at_start_so_an_update_shows_in_them_at_once(tmp_path, videos):
+    root = tmp_path / "projects"
+    client = TestClient(create_app(Settings(projects_root=root), ProjectStore(root)))
+    pid, (vid,) = project(client, videos)
+    client.put(f"/api/projects/{pid}/labels/{vid}", json=[{"behavior_id": 0, "start": 30, "end": 60}])
+    (root / pid / "labels.csv").write_text("video,behavior\nwalk_frontal.mp4,walking\n")      # as an older version left it
+    (root / pid / "videos.csv").unlink()
+    create_app(Settings(projects_root=root), ProjectStore(root))
+    for _ in range(100):
+        if (root / pid / "videos.csv").is_file() and "video_frames" in (root / pid / "labels.csv").read_text():
+            break
+        time.sleep(0.05)
+    assert "video_frames" in (root / pid / "labels.csv").read_text().splitlines()[0] and (root / pid / "videos.csv").is_file()
+
+
 def test_a_copy_is_saved_beside_the_videos_only_when_asked_each_folder_with_its_own_videos(tmp_path, videos, client):
     study = tree(tmp_path / "Gait study", videos, ["P01/walk.mp4", "P02/walk.mp4"])
     alone = tree(tmp_path / "elsewhere", videos, ["extra.mp4"])

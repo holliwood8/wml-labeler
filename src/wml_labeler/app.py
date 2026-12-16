@@ -590,6 +590,15 @@ def create_app(settings: Settings, store: ProjectStore) -> FastAPI:
         parent = str(here.parent) if here.parent != here else None
         return {"path": str(here), "parent": parent, "folders": folders, "videos": videos, "places": _places()}
 
+    def _refresh_copies() -> None:
+        """At start: every project's labels.csv and videos.csv as this version writes them. After an
+        update the copies then have its new columns at once, not only after the next change."""
+        with contextlib.suppress(Exception):     # never a reason not to start
+            for p in store.list():
+                _keep_copy(p.pid)
+
+    threading.Thread(target=_refresh_copies, daemon=True, name="copies").start()
+
     web = Path(__file__).parent / "web"
     app.mount("/", StaticFiles(directory=str(web), html=True), name="web")
     return app

@@ -965,7 +965,9 @@ function helpDialog() {
     el("div", { class: "sub" }, "Play the video. Where a behaviour starts, press its number (or click its name). Where it ends, press the same number again. The label appears as a coloured bar on the behaviour's row. Labels are saved by themselves."),
     el("table", { class: "keys" }, ...rows.map(([k, w]) => el("tr", {}, el("td", {}, ...K(k)), el("td", {}, w)))),
     el("div", { class: "sub", style: "margin-top: 12px" }, "With the mouse: drag along a behaviour's row to mark a label; click a label to select it; drag its edge to move its start or end. Roll the mouse wheel over the rows to zoom in time (with Shift: move sideways); double-click the seconds ruler to see the whole video again."),
-    el("div", { class: "sub" }, "To send your labels: ⬇ Export, top right, saves them as one file (CSV) that opens in Excel."),
+    el("div", { class: "sub" }, el("b", {}, "Finished. "), "When you have labelled a video to its end, tick Finished beside its name. A ✓ then shows in the list of videos, so you see what is left. A finished video with no labels means: watched, and none of the behaviours happened. Untick it if you go back to the video."),
+    el("div", { class: "sub" }, el("b", {}, "Sending your labels. "), "⬇ Export, top right, saves them as one file that opens in Excel: one line per label, and a second sheet with every video and whether it is finished."),
+    el("div", { class: "sub" }, el("b", {}, "Keeping the labels with the videos. "), "⬇ Export, then Save a copy beside the videos, puts a copy of the labels in a folder named wml-labels inside the videos' own folder, so whoever gets that folder has the labels too. It shows where it will write and asks first, and the videos are not touched. It is a copy of the labels as they are now: do it again after labelling more."),
     el("div", { class: "foot" }, el("button", { class: "primary", onclick: () => o.remove() }, "Close")));
 }
 
